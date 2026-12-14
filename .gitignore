@@ -1,0 +1,14 @@
+# SwiftPM & App Bundles
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+
+# Downloaded Frameworks, CoreML Weights & Python Export Venv
+Frameworks/
+Models/
+.venv-export/
+
+# macOS
+.DS_Store
