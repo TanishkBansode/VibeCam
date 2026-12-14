@@ -1,34 +1,5 @@
-#include <metal_stdlib>
-using namespace metal;
-
-struct ShaderParams {
-    uint  mode;
-    uint  paletteIndex;
-    uint  mirror;
-    uint  roomSplit;
-    float pixelSize;
-    float ditherStrength;
-    float bgDim;
-    float outlineStrength;
-    float rimStrength;
-    float halftoneScale;
-    float kuwaharaRadius;
-    float time;
-    uint  srcWidth;
-    uint  srcHeight;
-    uint  hasDepth;
-    uint  hasFaceParse;
-    float zoom;
-    float lightLift;
-    float depthStrength;
-    float dispMin;
-    float dispMax;
-    float inkContrast;
-    float portraitBeauty;
-    uint  hasLineArt;
-};
-
-constexpr sampler linearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
+// Sources/VibeCam/Shaders/InkManga.metal
+// (Common.metal prepended automatically by MetalRenderer)
 
 constant float BAYER8[64] = {
      0.0f/64.0f, 32.0f/64.0f,  8.0f/64.0f, 40.0f/64.0f,  2.0f/64.0f, 34.0f/64.0f, 10.0f/64.0f, 42.0f/64.0f,
@@ -41,43 +12,8 @@ constant float BAYER8[64] = {
     63.0f/64.0f, 31.0f/64.0f, 55.0f/64.0f, 23.0f/64.0f, 61.0f/64.0f, 29.0f/64.0f, 53.0f/64.0f, 21.0f/64.0f
 };
 
-inline float2 zoomedCamUV(float2 uv, float zoom, uint mirror) {
-    float z = max(1.0f, zoom);
-    float2 zuv = (uv - 0.5f) / z + 0.5f;
-    if (mirror != 0u) zuv.x = 1.0f - zuv.x;
-    return clamp(zuv, 0.001f, 0.999f);
-}
-
-inline float4 sampleFaceParseSmooth(texture2d<float, access::sample> parseTex, float2 camUV, float4 cropRect, uint hasFaceParse) {
-    if (hasFaceParse == 0u || cropRect.z <= 1e-4f || cropRect.w <= 1e-4f) return float4(0.0f);
-    float2 pUV = (camUV - cropRect.xy) / cropRect.zw;
-    if (pUV.x <= 0.005f || pUV.x >= 0.995f || pUV.y <= 0.005f || pUV.y >= 0.995f) return float4(0.0f);
-    float fadeX = smoothstep(0.005f, 0.05f, pUV.x) * smoothstep(0.995f, 0.95f, pUV.x);
-    float fadeY = smoothstep(0.005f, 0.05f, pUV.y) * smoothstep(0.995f, 0.95f, pUV.y);
-    float2 e = float2(4.5f / 512.0f);
-    float4 c = parseTex.sample(linearClamp, pUV) * 2.0f;
-    c += parseTex.sample(linearClamp, pUV + float2(-e.x,  0.0f));
-    c += parseTex.sample(linearClamp, pUV + float2( e.x,  0.0f));
-    c += parseTex.sample(linearClamp, pUV + float2( 0.0f, -e.y));
-    c += parseTex.sample(linearClamp, pUV + float2( 0.0f,  e.y));
-    return (c / 6.0f) * (fadeX * fadeY);
-}
-
-inline float luma(float3 c) {
-    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
-}
-
-inline float hash21(float2 p) {
-    p = fract(p * float2(123.34f, 456.21f));
-    p += dot(p, p + 45.32f);
-    return fract(p.x * p.y);
-}
-
-/// Phase B Neural InkManga:
-/// Real Informative Drawings artist pen lines (eyes, brows, nose, lips, hair, clothes & room)
-/// layered cleanly over Japanese manga paper, glossy sumi-black hair, 8x8 Obra Dinn screentone & 45-deg hatching!
 kernel void ink_manga_composite(
-    texture2d<float, access::sample> paintTex       [[texture(0)]],
+    texture2d<float, access::sample> lumaPaintTex   [[texture(0)]],
     texture2d<float, access::sample> maskTex        [[texture(1)]],
     texture2d<float, access::sample> faceParseTex   [[texture(2)]],
     texture2d<float, access::sample> depthNormalTex [[texture(3)]],
@@ -91,33 +27,32 @@ kernel void ink_manga_composite(
 
     float2 invRes = 1.0f / float2(p.srcWidth, p.srcHeight);
     float2 uv = (float2(gid) + 0.5f) * invRes;
-    float2 camUV = zoomedCamUV(uv, p.zoom, p.mirror);
+    float2 camUV = zoomedCamUV(uv, p);
 
-    float z = max(1.0f, p.zoom);
-    float2 stepMask = invRes / z;
+    float2 stepMask = camStepPerOutPixel(p);
     float dxSign = (p.mirror != 0u) ? -1.0f : 1.0f;
 
     float3 paperCol, midToneCol, inkCol, accentCol;
     switch (p.paletteIndex % 4u) {
-        case 0: // Obra Dinn Midnight / Cyber-Manga
+        case 0:
             paperCol   = float3(0.90f, 0.92f, 0.97f);
             midToneCol = float3(0.52f, 0.58f, 0.72f);
             inkCol     = float3(0.06f, 0.07f, 0.13f);
             accentCol  = float3(0.38f, 0.72f, 1.00f);
             break;
-        case 1: // Vintage Shonen Jump Print (Warm Cream + Sumi Ink + Red Accent)
+        case 1:
             paperCol   = float3(0.97f, 0.94f, 0.87f);
             midToneCol = float3(0.76f, 0.69f, 0.61f);
             inkCol     = float3(0.09f, 0.07f, 0.08f);
             accentCol  = float3(0.92f, 0.28f, 0.26f);
             break;
-        case 2: // Classic 1-Bit Sage Print
+        case 2:
             paperCol   = float3(0.92f, 0.96f, 0.86f);
             midToneCol = float3(0.56f, 0.66f, 0.50f);
             inkCol     = float3(0.05f, 0.10f, 0.08f);
             accentCol  = float3(0.32f, 0.86f, 0.58f);
             break;
-        default: // Studio G-Pen Espresso Sketchbook
+        default:
             paperCol   = float3(0.98f, 0.95f, 0.89f);
             midToneCol = float3(0.74f, 0.65f, 0.55f);
             inkCol     = float3(0.12f, 0.09f, 0.08f);
@@ -125,10 +60,9 @@ kernel void ink_manga_composite(
             break;
     }
 
-    float3 painted = paintTex.sample(linearClamp, uv).rgb;
-    float L = luma(painted);
+    float L = lumaPaintTex.sample(linearClamp, uv).r;
 
-    float4 fp = sampleFaceParseSmooth(faceParseTex, camUV, cropRect, p.hasFaceParse);
+    float4 fp = sampleFaceParse(faceParseTex, camUV, cropRect, p);
     float skinP = fp.r;
     float eyeP  = fp.g;
     float lipP  = fp.b;
@@ -144,18 +78,20 @@ kernel void ink_manga_composite(
     float fgMask = (p.roomSplit != 0u) ? smoothstep(0.28f, 0.72f, smoothMask) : 1.0f;
     float silEdge = (p.roomSplit != 0u) ? smoothstep(0.35f, 0.72f, length(float2(mR - mL, mD - mU)) * 1.85f) : 0.0f;
 
-    float4 dn = depthNormalTex.sample(linearClamp, uv);
-    float3 N = dn.xyz;
-    float prox = dn.w;
-
+    float3 N = float3(0.0f, 0.0f, 1.0f);
+    float prox = 0.5f;
     float tone = L;
-    if (p.hasDepth != 0u && p.depthStrength > 0.01f) {
-        float3 keyDir = normalize(float3(-0.52f, -0.48f, 0.70f));
-        float ndotl = dot(N, keyDir);
-        tone = clamp(tone + (ndotl - 0.56f) * 0.20f * p.depthStrength * fgMask * (1.0f - skinP * 0.65f), 0.0f, 1.0f);
+    if (p.hasDepth != 0u) {
+        float4 dn = depthNormalTex.sample(linearClamp, uv);
+        N = dn.xyz;
+        prox = dn.w;
+        if (p.depthStrength > 0.01f) {
+            float3 keyDir = normalize(float3(-0.52f, -0.48f, 0.70f));
+            float ndotl = dot(N, keyDir);
+            tone = clamp(tone + (ndotl - 0.56f) * 0.20f * p.depthStrength * fgMask * (1.0f - skinP * 0.65f), 0.0f, 1.0f);
+        }
     }
 
-    // Luminous clean manga paper on face skin; let neural line art draw the anatomy!
     tone = mix(tone, clamp(tone * 0.72f + 0.25f, 0.0f, 1.0f), skinP * 0.80f);
     tone = mix(tone, clamp(tone * 0.78f + 0.20f, 0.0f, 1.0f), lipP * 0.70f);
 
@@ -176,13 +112,11 @@ kernel void ink_manga_composite(
 
     float3 col = paperCol;
 
-    // Gentle screentone shading: very light on face skin so neural pen lines shine; rich on clothes & room!
     float stippleGuard = clamp(1.0f - skinP * 0.74f - eyeP * 0.88f - lipP * 0.78f, 0.0f, 1.0f);
     float midWeight = smoothstep(0.66f, 0.24f, tone) * stippleGuard;
     float stippleOn = step(bayer, midWeight * 0.80f);
     col = mix(col, midToneCol, stippleOn * 0.54f);
 
-    // 45-degree pen cross-hatching on shirt shadows, neck & room (clean off cheeks!)
     float hatchGuard = clamp(1.0f - skinP * 0.94f - featP * 0.96f, 0.0f, 1.0f);
     float shadowHatch = smoothstep(0.36f, 0.14f, tone) * hatchGuard;
     col = mix(col, inkCol, hatchA * shadowHatch * 0.82f);
@@ -190,39 +124,31 @@ kernel void ink_manga_composite(
     float deepHatch = smoothstep(0.20f, 0.07f, tone) * hatchGuard;
     col = mix(col, inkCol, hatchB * deepHatch * 0.88f);
 
-    // Glossy sumi-black ink strictly on dark hair, pupils & deep crevices
     float blackThresh = mix(0.13f, 0.24f, hairP);
     float solidBlack = smoothstep(blackThresh, 0.045f, tone) * (1.0f - skinP * 0.92f);
     col = mix(col, inkCol, solidBlack);
 
-    // === PHASE B: REAL NEURAL MANGA LINE ART (Informative Drawings CVPR 2022) ===
     float artistInk = 0.0f;
     if (p.hasLineArt != 0u) {
         float rawLine = lineArtTex.sample(linearClamp, camUV).r;
-        // Ink slider (0.3..1.4) cleanly tunes pen weight from delicate sketch -> bold Shonen ink!
         float contrastNorm = clamp((p.inkContrast - 0.3f) / 1.1f, 0.0f, 1.0f);
         float lo = mix(0.24f, 0.08f, contrastNorm);
         float hi = lo + 0.32f;
         float lineStrength = smoothstep(lo, hi, rawLine);
 
-        // Crisp expressive pen weight on eyes, eyebrows, nose & mouth; bold clean contours on clothes/room!
         float featureBoost = mix(1.0f, 1.25f, featP);
-        // Slightly lighten background room ink (0.72) so you pop forward like the manga protagonist!
         float fgBoost = (p.roomSplit != 0u) ? mix(0.70f, 1.0f, fgMask) : 1.0f;
         artistInk = clamp(lineStrength * featureBoost * fgBoost, 0.0f, 1.0f);
     } else {
-        // Fallback DoG only during first 2 seconds while LineArt_512x288 compiles
-        float lC = luma(paintTex.sample(linearClamp, uv).rgb);
         float lBlur = (
-            luma(paintTex.sample(linearClamp, uv + float2(-1.5f,  0.0f) * invRes).rgb) +
-            luma(paintTex.sample(linearClamp, uv + float2( 1.5f,  0.0f) * invRes).rgb) +
-            luma(paintTex.sample(linearClamp, uv + float2( 0.0f, -1.5f) * invRes).rgb) +
-            luma(paintTex.sample(linearClamp, uv + float2( 0.0f,  1.5f) * invRes).rgb)
+            lumaPaintTex.sample(linearClamp, uv + float2(-1.5f,  0.0f) * invRes).r +
+            lumaPaintTex.sample(linearClamp, uv + float2( 1.5f,  0.0f) * invRes).r +
+            lumaPaintTex.sample(linearClamp, uv + float2( 0.0f, -1.5f) * invRes).r +
+            lumaPaintTex.sample(linearClamp, uv + float2( 0.0f,  1.5f) * invRes).r
         ) * 0.25f;
-        artistInk = (1.0f - smoothstep(-0.040f, -0.008f, lC - 0.984f * lBlur)) * max(1.0f - skinP * 0.65f, featP * 0.95f);
+        artistInk = (1.0f - smoothstep(-0.040f, -0.008f, L - 0.984f * lBlur)) * max(1.0f - skinP * 0.65f, featP * 0.95f);
     }
 
-    // When neural LineArt is active, trust its hand-inked contours (drop redundant thick cutout border)
     float silWeight = (p.hasLineArt != 0u) ? 0.0f : 0.72f;
     float totalInk = clamp(max(artistInk, silEdge * silWeight) * p.outlineStrength, 0.0f, 1.0f);
     col = mix(col, inkCol, totalInk);

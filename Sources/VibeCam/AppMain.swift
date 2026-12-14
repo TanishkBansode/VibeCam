@@ -1,6 +1,12 @@
+// Sources/VibeCam/AppMain.swift
 import SwiftUI
 import MetalKit
 import AppKit
+
+@MainActor
+final class TelemetryStore: ObservableObject {
+    @Published var telemetry = RenderTelemetry()
+}
 
 @MainActor
 final class AppState: ObservableObject {
@@ -35,36 +41,60 @@ final class AppState: ObservableObject {
 
     @Published var cameras: [CameraDeviceInfo] = []
     @Published var selectedCameraID: String = ""
+    @Published var cameraDenied: Bool = false
     @Published var showHUD: Bool = true
-    @Published var isPreviewVisible: Bool = true
+    @Published var isPreviewVisible: Bool = true {
+        didSet {
+            renderer.setPreviewVisible(isPreviewVisible)
+            if isPreviewVisible {
+                requestPreviewRedraw()
+            }
+        }
+    }
     @Published var syphonConnected: Bool = false
     @Published var faceParseReady: Bool = false
     @Published var lineArtReady: Bool = false
     @Published var da3Ready: Bool = false
+    let telemetryStore = TelemetryStore()
 
     let capture = CaptureEngine()
     let vision = VisionEngine()
     let renderer: MetalRenderer
     let syphon: SyphonSink
 
+    weak var previewMTKView: MTKView?
+
     private var keyMonitor: Any?
     private var statusTimer: Timer?
+    private var didShutdown = false
 
     private init() {
         let d = UserDefaults.standard
-        self.mode         = VibeMode(rawValue: UInt32(d.integer(forKey: Keys.mode))) ?? .spiderPrint
-        self.palette      = PalettePreset(rawValue: UInt32(d.integer(forKey: Keys.palette))) ?? .tokyoNight
-        self.onTwos       = d.object(forKey: Keys.onTwos) as? Bool ?? true
-        self.roomSplit    = d.object(forKey: Keys.roomSplit) as? Bool ?? true
-        self.depthEnabled = d.object(forKey: Keys.depthEnabled) as? Bool ?? false
-        self.mirror       = d.object(forKey: Keys.mirror) as? Bool ?? true
-        let savedPixel    = d.float(forKey: Keys.pixelSize)
-        self.pixelSize    = savedPixel > 0 ? savedPixel : 5.0
-        self.rimStrength  = d.object(forKey: Keys.rimStrength) as? Float ?? 0.78
-        self.inkContrast  = d.object(forKey: Keys.inkContrast) as? Float ?? 0.85
-        let savedZoom     = d.float(forKey: Keys.zoom)
+        if let rawMode = d.object(forKey: Keys.mode) as? NSNumber,
+           let parsedMode = VibeMode(rawValue: rawMode.uint32Value) {
+            self.mode = parsedMode
+        } else {
+            self.mode = .spiderPrint
+        }
+
+        if let rawPal = d.object(forKey: Keys.palette) as? NSNumber,
+           let parsedPal = PalettePreset(rawValue: rawPal.uint32Value) {
+            self.palette = parsedPal
+        } else {
+            self.palette = .tokyoNight
+        }
+
+        self.onTwos       = (d.object(forKey: Keys.onTwos) as? NSNumber)?.boolValue ?? true
+        self.roomSplit    = (d.object(forKey: Keys.roomSplit) as? NSNumber)?.boolValue ?? true
+        self.depthEnabled = (d.object(forKey: Keys.depthEnabled) as? NSNumber)?.boolValue ?? false
+        self.mirror       = (d.object(forKey: Keys.mirror) as? NSNumber)?.boolValue ?? true
+        let savedPixel    = (d.object(forKey: Keys.pixelSize) as? NSNumber)?.floatValue ?? 5.0
+        self.pixelSize    = savedPixel >= 3.0 ? savedPixel : 5.0
+        self.rimStrength  = (d.object(forKey: Keys.rimStrength) as? NSNumber)?.floatValue ?? 0.78
+        self.inkContrast  = (d.object(forKey: Keys.inkContrast) as? NSNumber)?.floatValue ?? 0.85
+        let savedZoom     = (d.object(forKey: Keys.zoom) as? NSNumber)?.floatValue ?? 1.0
         self.zoom         = savedZoom >= 1.0 ? savedZoom : 1.0
-        self.lightLift    = d.object(forKey: Keys.lightLift) as? Float ?? 0.0
+        self.lightLift    = (d.object(forKey: Keys.lightLift) as? NSNumber)?.floatValue ?? 0.0
 
         let discovered = CaptureEngine.availableCameras()
         self.cameras = discovered
@@ -83,14 +113,39 @@ final class AppState: ObservableObject {
         self.renderer.frameSink = self.syphon
 
         let rendererRef = self.renderer
+        self.renderer.onFrameReady = { [weak self] in
+            DispatchQueue.main.async {
+                self?.requestPreviewRedraw()
+            }
+        }
         self.capture.onNewPixelBuffer = { buffer in
             rendererRef.processCameraFrame(buffer)
         }
+        self.capture.onAuthorizationDenied = { [weak self] in
+            DispatchQueue.main.async { self?.cameraDenied = true }
+        }
+        self.capture.onCamerasChanged = { [weak self] in
+            DispatchQueue.main.async { self?.refreshCameras() }
+        }
+        self.capture.onCameraSwitched = { [weak self] activeID in
+            rendererRef.notifyCameraSwitched()
+            DispatchQueue.main.async {
+                guard let self, self.selectedCameraID != activeID else { return }
+                self.selectedCameraID = activeID
+                UserDefaults.standard.set(activeID, forKey: Keys.cameraID)
+            }
+        }
 
         saveAndSync()
+        renderer.setPreviewVisible(isPreviewVisible)
         installShortcutsOnce()
         startStatusPolling()
         capture.start(preferredDeviceID: selectedCameraID.isEmpty ? nil : selectedCameraID)
+    }
+
+    func requestPreviewRedraw() {
+        guard isPreviewVisible, let view = previewMTKView else { return }
+        view.setNeedsDisplay(view.bounds)
     }
 
     func refreshCameras() {
@@ -153,14 +208,26 @@ final class AppState: ObservableObject {
         renderer.reloadShaders()
     }
 
+    /// Strict race-free shutdown order:
+    /// 1. Stop UI timers/monitors -> 2. Stop camera synchronously -> 3. Drain computeQueue -> 4. Stop Syphon.
     func shutdown() {
+        guard !didShutdown else { return }
+        didShutdown = true
+
         statusTimer?.invalidate()
+        statusTimer = nil
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+
+        capture.stopSync()
+        renderer.shutdown()
         syphon.stop()
-        capture.stop()
     }
 
     private func startStatusPolling() {
-        statusTimer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
+        let timer = Timer.scheduledTimer(withTimeInterval: 0.75, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let connected = self.syphon.hasClients
@@ -171,14 +238,21 @@ final class AppState: ObservableObject {
                 if self.lineArtReady != lined { self.lineArtReady = lined }
                 let ready = self.renderer.depthEngine.isReady
                 if self.da3Ready != ready { self.da3Ready = ready }
+                let nextTelemetry = self.renderer.telemetry
+                if self.telemetryStore.telemetry != nextTelemetry {
+                    self.telemetryStore.telemetry = nextTelemetry
+                }
             }
         }
+        timer.tolerance = 0.2
+        statusTimer = timer
     }
 
     private func installShortcutsOnce() {
         guard keyMonitor == nil else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             guard let self,
+                  self.isPreviewVisible,
                   event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
                   let chars = event.charactersIgnoringModifiers?.lowercased() else {
                 return event
@@ -201,26 +275,24 @@ final class AppState: ObservableObject {
 }
 
 struct MetalCanvasView: NSViewRepresentable {
-    let renderer: MetalRenderer
-    let isPaused: Bool
+    let state: AppState
 
     func makeNSView(context: Context) -> MTKView {
         let view = MTKView()
-        view.device = renderer.device
+        view.device = state.renderer.device
         view.colorPixelFormat = .bgra8Unorm
+        view.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         view.framebufferOnly = true
-        view.preferredFramesPerSecond = 30
-        view.isPaused = isPaused
+        // Demand-driven redraw: zero wasted CVDisplayLink wakeups in 12fps On-Twos mode!
+        view.enableSetNeedsDisplay = true
+        view.isPaused = true
         view.clearColor = MTLClearColor(red: 0.05, green: 0.05, blue: 0.07, alpha: 1.0)
-        view.delegate = renderer
+        view.delegate = state.renderer
+        state.previewMTKView = view
         return view
     }
 
-    func updateNSView(_ nsView: MTKView, context: Context) {
-        if nsView.isPaused != isPaused {
-            nsView.isPaused = isPaused
-        }
-    }
+    func updateNSView(_ nsView: MTKView, context: Context) {}
 }
 
 struct ContentView: View {
@@ -228,8 +300,30 @@ struct ContentView: View {
 
     var body: some View {
         ZStack(alignment: .bottom) {
-            MetalCanvasView(renderer: state.renderer, isPaused: !state.isPreviewVisible)
+            MetalCanvasView(state: state)
                 .ignoresSafeArea()
+
+            if state.cameraDenied {
+                VStack(spacing: 10) {
+                    Image(systemName: "video.slash.fill")
+                        .font(.largeTitle)
+                        .foregroundStyle(.orange)
+                    Text("Camera Permission Required")
+                        .font(.headline)
+                    Text("Enable VibeCam in System Settings → Privacy & Security → Camera, then relaunch.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button("Open Camera Privacy Settings") {
+                        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera") {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                }
+                .padding(24)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16))
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
 
             if state.showHUD {
                 VStack(spacing: 8) {
@@ -339,12 +433,13 @@ struct ContentView: View {
                 .padding(14)
             }
         }
-        .frame(minWidth: 720, minHeight: 380)
+        .frame(minWidth: 720, minHeight: 405)
     }
 }
 
 struct MenuBarControls: View {
     @ObservedObject var state: AppState
+    @ObservedObject var telemetryStore: TelemetryStore
     let onTogglePreview: () -> Void
 
     var body: some View {
@@ -352,6 +447,28 @@ struct MenuBarControls: View {
              ? (state.syphonConnected ? "● OBS Connected (Syphon)" : "○ Syphon Ready — Add 'VibeCam' in OBS")
              : "Syphon Unavailable")
             .font(.caption)
+
+        let tel = telemetryStore.telemetry
+        if tel.isIdlePaused {
+            Text("Idle — 0% GPU/ANE (Preview Hidden, No OBS)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else if tel.fps > 0 {
+            let neuralParts = [
+                state.faceParseReady ? String(format: "Face %.0fms", tel.faceParseMs) : nil,
+                (state.mode != .cozyPixel && state.lineArtReady) ? String(format: "Ink %.0fms", tel.lineArtMs) : nil,
+                (state.depthEnabled && state.da3Ready) ? String(format: "DA3 %.0fms", tel.depthMs) : nil
+            ].compactMap { $0 }.joined(separator: " · ")
+
+            Text(String(
+                format: "%.1f FPS · GPU %.1f ms%@",
+                tel.fps,
+                tel.gpuMs,
+                neuralParts.isEmpty ? "" : " · \(neuralParts)"
+            ))
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+        }
 
         Divider()
 
@@ -398,6 +515,10 @@ struct MenuBarControls: View {
 
         Divider()
 
+        Button("Reload Shaders [R]") {
+            state.hotReloadShaders()
+        }
+
         Button("Quit VibeCam") {
             state.shutdown()
             NSApp.terminate(nil)
@@ -438,7 +559,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             defer: false
         )
         window.title = "VibeCam"
-        window.minSize = NSSize(width: 720, height: 380)
+        window.contentAspectRatio = NSSize(width: 16, height: 9)
+        window.contentMinSize = NSSize(width: 720, height: 405)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentView = NSHostingView(rootView: ContentView(state: AppState.shared))
@@ -496,6 +618,7 @@ struct VibeCamApp: App {
         MenuBarExtra("VibeCam", systemImage: state.syphonConnected ? "sparkles.tv.fill" : "sparkles.tv") {
             MenuBarControls(
                 state: state,
+                telemetryStore: state.telemetryStore,
                 onTogglePreview: { appDelegate.togglePreviewWindow() }
             )
         }

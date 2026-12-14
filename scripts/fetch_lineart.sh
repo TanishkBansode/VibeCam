@@ -17,7 +17,8 @@ mkdir -p "$MODEL_DIR"
 if [[ ! -f "$PTH_PATH" ]]; then
     URL="https://huggingface.co/lllyasviel/Annotators/resolve/main/sk_model.pth"
     echo "[LineArt] Downloading MIT Informative Drawings weights (17 MB)..."
-    curl -fL --progress-bar "$URL" -o "$PTH_PATH"
+    curl -fL --progress-bar "$URL" -o "$PTH_PATH.tmp"
+    mv "$PTH_PATH.tmp" "$PTH_PATH"
 fi
 
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then

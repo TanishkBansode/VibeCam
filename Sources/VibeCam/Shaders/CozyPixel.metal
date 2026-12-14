@@ -1,98 +1,27 @@
-#include <metal_stdlib>
-using namespace metal;
+// Sources/VibeCam/Shaders/CozyPixel.metal
+// (Common.metal prepended automatically by MetalRenderer)
 
-struct ShaderParams {
-    uint  mode;
-    uint  paletteIndex;
-    uint  mirror;
-    uint  roomSplit;
-    float pixelSize;
-    float ditherStrength;
-    float bgDim;
-    float outlineStrength;
-    float rimStrength;
-    float halftoneScale;
-    float kuwaharaRadius;
-    float time;
-    uint  srcWidth;
-    uint  srcHeight;
-    uint  hasDepth;
-    uint  hasFaceParse;
-    float zoom;
-    float lightLift;
-    float depthStrength;
-    float dispMin;
-    float dispMax;
-    float inkContrast;
-    float portraitBeauty;
-    uint  hasLineArt;
-};
-
-constexpr sampler linearClamp(coord::normalized, address::clamp_to_edge, filter::linear);
-
-inline float2 zoomedCamUV(float2 uv, float zoom, uint mirror) {
-    float z = max(1.0f, zoom);
-    float2 zuv = (uv - 0.5f) / z + 0.5f;
-    if (mirror != 0u) zuv.x = 1.0f - zuv.x;
-    return clamp(zuv, 0.001f, 0.999f);
-}
-
-inline float4 sampleFaceParse(texture2d<float, access::sample> parseTex, float2 camUV, float4 cropRect, uint hasFaceParse) {
-    if (hasFaceParse == 0u || cropRect.z <= 1e-4f || cropRect.w <= 1e-4f) return float4(0.0f);
-    float2 pUV = (camUV - cropRect.xy) / cropRect.zw;
-    if (pUV.x <= 0.005f || pUV.x >= 0.995f || pUV.y <= 0.005f || pUV.y >= 0.995f) return float4(0.0f);
-    float fadeX = smoothstep(0.005f, 0.045f, pUV.x) * smoothstep(0.995f, 0.955f, pUV.x);
-    float fadeY = smoothstep(0.005f, 0.045f, pUV.y) * smoothstep(0.995f, 0.955f, pUV.y);
-    return parseTex.sample(linearClamp, pUV) * (fadeX * fadeY);
-}
-
-inline float luminance(float3 c) {
-    return dot(c, float3(0.2126f, 0.7152f, 0.0722f));
-}
-
-inline float3 srgbToLinear(float3 c) {
-    return pow(clamp(c, 1e-6f, 1.0f), float3(2.2f));
-}
-
-inline float3 linearToOklab(float3 c) {
-    float l = 0.4122214708f * c.r + 0.5363325363f * c.g + 0.0514459929f * c.b;
-    float m = 0.2119034982f * c.r + 0.6806995451f * c.g + 0.1073969566f * c.b;
-    float s = 0.0883024619f * c.r + 0.2817188376f * c.g + 0.6299787005f * c.b;
-
-    float l_ = pow(max(l, 1e-6f), 1.0f / 3.0f);
-    float m_ = pow(max(m, 1e-6f), 1.0f / 3.0f);
-    float s_ = pow(max(s, 1e-6f), 1.0f / 3.0f);
-
-    return float3(
-        0.2104542553f * l_ + 0.7936177850f * m_ - 0.0040720468f * s_,
-        1.9779984951f * l_ - 2.4285922050f * m_ + 0.4505937099f * s_,
-        0.0259040371f * l_ + 0.7827717662f * m_ - 0.8086757660f * s_
-    );
-}
-
-// Unified 16-Color Lospec-Grade Artist Palettes:
-// Cool room tones + 5-step warm portrait skin ramp + natural rose lips + dark ink live cleanly together!
 constant float3 PALETTES16[4][16] = {
-    // 0: Tokyo Night 16 (Indigo IDE Room + Warm Skin + Rose Lips + Neon Accents)
+    // 0: Tokyo Night 16
     {
-        float3(0.075f, 0.078f, 0.122f), // #13141f Deep Ink
-        float3(0.122f, 0.137f, 0.208f), // #1f2335 Night Shadow
-        float3(0.204f, 0.231f, 0.345f), // #343b58 Storm Indigo
-        float3(0.337f, 0.373f, 0.537f), // #565f89 Cool Slate
-        float3(0.231f, 0.431f, 0.647f), // #3b6ea5 Deep Cyan-Blue
-        float3(0.478f, 0.635f, 0.969f), // #7aa2f7 Tokyo Blue
-        float3(0.733f, 0.604f, 0.969f), // #bb9af7 Lavender Accent
-        float3(0.278f, 0.180f, 0.204f), // #472e34 Deep Warm Umber Shadow
-        float3(0.451f, 0.286f, 0.275f), // #734946 Warm Terracotta Shadow
-        float3(0.651f, 0.431f, 0.345f), // #a66e58 Warm Tan Skin
-        float3(0.851f, 0.624f, 0.486f), // #d99f7c Golden Peach Skin
-        float3(0.949f, 0.800f, 0.690f), // #f2ccb0 Luminous Skin Light
-        float3(0.620f, 0.310f, 0.361f), // #9e4f5c Muted Rose Lip Shadow
-        float3(0.831f, 0.455f, 0.494f), // #d4747e Natural Warm Rose Lip
-        float3(0.910f, 0.875f, 0.835f), // #e8dfd5 Warm Cream
-        float3(0.980f, 0.965f, 0.941f)  // #faf6f0 Crisp Highlight
+        float3(0.075f, 0.078f, 0.122f),
+        float3(0.122f, 0.137f, 0.208f),
+        float3(0.204f, 0.231f, 0.345f),
+        float3(0.337f, 0.373f, 0.537f),
+        float3(0.231f, 0.431f, 0.647f),
+        float3(0.478f, 0.635f, 0.969f),
+        float3(0.733f, 0.604f, 0.969f),
+        float3(0.278f, 0.180f, 0.204f),
+        float3(0.451f, 0.286f, 0.275f),
+        float3(0.651f, 0.431f, 0.345f),
+        float3(0.851f, 0.624f, 0.486f),
+        float3(0.949f, 0.800f, 0.690f),
+        float3(0.620f, 0.310f, 0.361f),
+        float3(0.831f, 0.455f, 0.494f),
+        float3(0.910f, 0.875f, 0.835f),
+        float3(0.980f, 0.965f, 0.941f)
     },
-    // 1: Warm Sunset 16 (Golden Hour Portrait + Deep Teal Room)
+    // 1: Warm Sunset 16
     {
         float3(0.055f, 0.098f, 0.157f),
         float3(0.114f, 0.180f, 0.263f),
@@ -111,7 +40,7 @@ constant float3 PALETTES16[4][16] = {
         float3(0.918f, 0.855f, 0.788f),
         float3(1.000f, 0.973f, 0.929f)
     },
-    // 2: Game Boy Lush 16 (Smooth Retro Olive-Sage-Ivory Handheld)
+    // 2: Game Boy Lush 16
     {
         float3(0.047f, 0.094f, 0.071f),
         float3(0.090f, 0.165f, 0.122f),
@@ -130,7 +59,7 @@ constant float3 PALETTES16[4][16] = {
         float3(0.937f, 0.961f, 0.835f),
         float3(0.973f, 0.984f, 0.914f)
     },
-    // 3: Lo-Fi Espresso 16 (Cozy Cafe Studio)
+    // 3: Lo-Fi Espresso 16
     {
         float3(0.094f, 0.075f, 0.078f),
         float3(0.165f, 0.129f, 0.133f),
@@ -158,7 +87,19 @@ constant float BAYER4[16] = {
     15.0f/16.0f,  7.0f/16.0f, 13.0f/16.0f,  5.0f/16.0f
 };
 
-/// Pass 1: Contrast-Aware PixelOE Outline Expansion on already-prepped studio `prepCamTex`
+/// One-shot 64-thread precomputation run ONCE inside MetalRenderer.reloadShaders()!
+/// Eliminates 96 pow() calls per pixel (88.5M pow()/frame) while preserving live [R] hot-reload!
+kernel void cozy_precompute_palettes(
+    device float4* paletteLabOut [[buffer(0)]],
+    uint2          gid           [[thread_position_in_grid]]
+) {
+    if (gid.x >= 16u || gid.y >= 4u) return;
+    float3 srgb = PALETTES16[gid.y][gid.x];
+    float3 lab = linearToOklab(srgbToLinear(srgb));
+    paletteLabOut[gid.y * 16u + gid.x] = float4(lab, 0.0f);
+}
+
+/// Pass 1: Contrast-Aware PixelOE Outline Expansion on `prepCamTex`
 kernel void pixeloe_preprocess(
     texture2d<float, access::sample> prepCamTex   [[texture(0)]],
     texture2d<float, access::sample> faceParseTex [[texture(1)]],
@@ -171,14 +112,14 @@ kernel void pixeloe_preprocess(
 
     float2 invRes = 1.0f / float2(p.srcWidth, p.srcHeight);
     float2 uv = (float2(gid) + 0.5f) * invRes;
-    float2 camUV = zoomedCamUV(uv, p.zoom, p.mirror);
+    float2 camUV = zoomedCamUV(uv, p);
 
-    float4 fp = sampleFaceParse(faceParseTex, camUV, cropRect, p.hasFaceParse);
+    float4 fp = sampleFaceParse(faceParseTex, camUV, cropRect, p);
     float skinP = fp.r;
 
     float2 stride = invRes * max(1.0f, p.pixelSize * 0.42f);
     float3 center = prepCamTex.sample(linearClamp, uv).rgb;
-    float centerL = luminance(center);
+    float centerL = luma(center);
 
     float3 minCol = center;
     float3 maxCol = center;
@@ -189,7 +130,7 @@ kernel void pixeloe_preprocess(
     for (int dy = -1; dy <= 1; ++dy) {
         for (int dx = -1; dx <= 1; ++dx) {
             float3 s = prepCamTex.sample(linearClamp, uv + float2(float(dx), float(dy)) * stride).rgb;
-            float l = luminance(s);
+            float l = luma(s);
             sumL += l;
             if (l < minL) { minL = l; minCol = s; }
             if (l > maxL) { maxL = l; maxCol = s; }
@@ -201,7 +142,6 @@ kernel void pixeloe_preprocess(
     float darkSkew = clamp((meanL - minL) / (contrast + 1e-4f), 0.0f, 1.0f);
     float brightSkew = clamp((maxL - meanL) / (contrast + 1e-4f), 0.0f, 1.0f);
 
-    // Keep PixelOE outline expansion crisp on eyes, brows, hair & clothes; gentle on pixel-exact skin
     float skinGuard = 1.0f - skinP * 0.82f;
     float weight = smoothstep(0.12f, 0.42f, contrast) * p.outlineStrength * skinGuard;
     float3 expanded = center;
@@ -214,26 +154,29 @@ kernel void pixeloe_preprocess(
     outTex.write(float4(expanded, 1.0f), gid);
 }
 
-/// Pass 2: True 2x2 Sub-Cell Block Downsampling + Unified 16-Color OKLab Matching + Zero Dual-Palette Seams!
-kernel void cozy_pixel_render(
+/// Pass 2A: Coarse-Grid Cell Quantization — dispatched ONLY at ceil(W/cell) x ceil(H/cell)!
+/// At pixelSize=5: 256x144 = 36,864 threads instead of 921,600 (25x fewer threads!).
+kernel void cozy_pixel_cells(
     texture2d<float, access::sample> prepTex        [[texture(0)]],
     texture2d<float, access::sample> maskTex        [[texture(1)]],
     texture2d<float, access::sample> faceParseTex   [[texture(2)]],
     texture2d<float, access::sample> depthNormalTex [[texture(3)]],
-    texture2d<float, access::write>  outTex         [[texture(4)]],
+    texture2d<float, access::write>  cellOutTex     [[texture(4)]],
     constant ShaderParams&           p              [[buffer(0)]],
     constant float4&                 cropRect       [[buffer(1)]],
-    uint2                            gid            [[thread_position_in_grid]]
+    constant float4*                 paletteLab     [[buffer(2)]],
+    uint2                            cellGid        [[thread_position_in_grid]]
 ) {
-    if (gid.x >= p.srcWidth || gid.y >= p.srcHeight) return;
-
     float cell = max(2.0f, round(p.pixelSize));
-    float2 cellIdx = floor(float2(gid) / cell);
-    float2 cellCenter = (cellIdx + 0.5f) * cell;
-    float2 invRes = 1.0f / float2(p.srcWidth, p.srcHeight);
-    float2 uv = cellCenter * invRes;
+    uint gridW = uint(ceil(float(p.srcWidth) / cell));
+    uint gridH = uint(ceil(float(p.srcHeight) / cell));
+    if (cellGid.x >= gridW || cellGid.y >= gridH) return;
+    if (cellGid.x >= cellOutTex.get_width() || cellGid.y >= cellOutTex.get_height()) return;
 
-    // 2x2 sub-cell block sampling eliminates pixel aliasing and keeps eyes/lips clean!
+    float2 invRes = 1.0f / float2(p.srcWidth, p.srcHeight);
+    float2 cellCenter = (float2(cellGid) + 0.5f) * cell;
+    float2 uv = clamp(cellCenter * invRes, 0.001f, 0.999f);
+
     float2 qOff = invRes * (cell * 0.25f);
     float3 c00 = prepTex.sample(linearClamp, uv + float2(-qOff.x, -qOff.y)).rgb;
     float3 c10 = prepTex.sample(linearClamp, uv + float2( qOff.x, -qOff.y)).rgb;
@@ -241,24 +184,32 @@ kernel void cozy_pixel_render(
     float3 c11 = prepTex.sample(linearClamp, uv + float2( qOff.x,  qOff.y)).rgb;
     float3 col = (c00 + c10 + c01 + c11) * 0.25f;
 
-    float2 camUV = zoomedCamUV(uv, p.zoom, p.mirror);
+    float2 camUV = zoomedCamUV(uv, p);
     float mask = maskTex.sample(linearClamp, camUV).r;
-    float4 fp = sampleFaceParse(faceParseTex, camUV, cropRect, p.hasFaceParse);
+    float4 fp = sampleFaceParse(faceParseTex, camUV, cropRect, p);
     float skinP = fp.r;
     float eyeP  = fp.g;
 
-    // On eyes/brows, bias toward sharpest dark sub-pixel so pupils & lashes stay defined at 5px scale!
-    if (eyeP > 0.35f) {
+    // Contrast-gated eye darkening: keeps pupils/frames crisp while leaving skin behind clear glasses lenses clean!
+    if (eyeP > 0.30f) {
+        float l00 = luma(c00), l10 = luma(c10), l01 = luma(c01), l11 = luma(c11);
+        float minL = min(min(l00, l10), min(l01, l11));
+        float maxL = max(max(l00, l10), max(l01, l11));
         float3 darkest = c00;
-        if (luminance(c10) < luminance(darkest)) darkest = c10;
-        if (luminance(c01) < luminance(darkest)) darkest = c01;
-        if (luminance(c11) < luminance(darkest)) darkest = c11;
-        col = mix(col, darkest, eyeP * 0.45f);
+        if (l10 <= minL) darkest = c10;
+        if (l01 <= minL) darkest = c01;
+        if (l11 <= minL) darkest = c11;
+        float eyeContrast = smoothstep(0.06f, 0.24f, maxL - minL);
+        col = mix(col, darkest, eyeP * eyeContrast * 0.50f);
     }
 
-    float4 dn = depthNormalTex.sample(linearClamp, uv);
-    float3 N = dn.xyz;
-    float prox = dn.w;
+    float3 N = float3(0.0f, 0.0f, 1.0f);
+    float prox = 0.5f;
+    if (p.hasDepth != 0u) {
+        float4 dn = depthNormalTex.sample(linearClamp, uv);
+        N = dn.xyz;
+        prox = dn.w;
+    }
 
     float isOutline = 0.0f;
     if (p.roomSplit != 0u) {
@@ -275,8 +226,7 @@ kernel void cozy_pixel_render(
             col = mix(dimBg * roomCool, col, bgFactor);
         }
 
-        float z = max(1.0f, p.zoom);
-        float2 stepMask = float2(cell * invRes.x, cell * invRes.y) / z;
+        float2 stepMask = camStepPerOutPixel(p) * cell;
         float mL = maskTex.sample(linearClamp, camUV + float2(-stepMask.x, 0.0f)).r;
         float mR = maskTex.sample(linearClamp, camUV + float2( stepMask.x, 0.0f)).r;
         float mU = maskTex.sample(linearClamp, camUV + float2(0.0f, -stepMask.y)).r;
@@ -293,39 +243,52 @@ kernel void cozy_pixel_render(
         col = clamp(col * (1.0f + sculpt), 0.0f, 1.0f);
     }
 
-    // Rock-steady 4x4 Bayer dithering (gentle on pixel-exact face skin, crisp on room & clothes)
-    uint bx = uint(cellIdx.x) & 3u;
-    uint by = uint(cellIdx.y) & 3u;
-    float bayer = BAYER4[by * 4u + bx] - 0.5f;
+    float bayer = BAYER4[(cellGid.y & 3u) * 4u + (cellGid.x & 3u)] - 0.5f;
     float localDither = p.ditherStrength * (1.0f - skinP * 0.75f);
 
     float3 lab = linearToOklab(srgbToLinear(col));
     lab.x = clamp(lab.x + bayer * 0.10f * localDither, 0.0f, 1.0f);
 
-    // ONE UNIFIED 16-COLOR PALETTE MATCH — zero dual-palette seams, zero blue lips, zero wall halos!
     uint palIdx = min(p.paletteIndex, 3u);
+    uint palBase = palIdx * 16u;
     float bestDist = 1e9f;
-    float3 bestColor = PALETTES16[palIdx][0];
+    uint bestIdx = 0u;
 
-    for (uint i = 0; i < 16; ++i) {
-        float3 cand = PALETTES16[palIdx][i];
-        float3 candLab = linearToOklab(srgbToLinear(cand));
-        float3 diff = lab - candLab;
-        // Balanced OKLab metric preserves hue fidelity so warm skin/rose lips never snap to slate blue!
+    // ZERO pow() calls in loop — reads precomputed OKLab directly from constant cache!
+    for (uint i = 0u; i < 16u; ++i) {
+        float3 diff = lab - paletteLab[palBase + i].xyz;
         float d = diff.x * diff.x * 1.15f + (diff.y * diff.y + diff.z * diff.z) * 1.65f;
         if (d < bestDist) {
             bestDist = d;
-            bestColor = cand;
+            bestIdx = i;
         }
     }
 
-    if (isOutline > 0.5f && p.outlineStrength > 0.1f) {
-        bestColor = PALETTES16[palIdx][0];
-    }
+    float3 bestColor = (isOutline > 0.5f && p.outlineStrength > 0.1f)
+        ? PALETTES16[palIdx][0]
+        : PALETTES16[palIdx][bestIdx];
 
+    cellOutTex.write(float4(bestColor, 1.0f), cellGid);
+}
+
+/// Pass 2B: Ultra-lightweight 1-read nearest upsample + subtle CRT scanline to 1280x720 (~0.07 ms).
+kernel void cozy_pixel_present(
+    texture2d<float, access::read>  cellTex [[texture(0)]],
+    texture2d<float, access::write> outTex  [[texture(1)]],
+    constant ShaderParams&          p       [[buffer(0)]],
+    uint2                           gid     [[thread_position_in_grid]]
+) {
+    if (gid.x >= p.srcWidth || gid.y >= p.srcHeight) return;
+
+    float cell = max(2.0f, round(p.pixelSize));
+    uint2 cellIdx = min(
+        uint2(floor(float2(gid) / cell)),
+        uint2(cellTex.get_width() - 1u, cellTex.get_height() - 1u)
+    );
+
+    float3 col = cellTex.read(cellIdx).rgb;
     float localY = fract(float(gid.y) / cell);
     float scanline = 1.0f - 0.045f * smoothstep(0.78f, 1.0f, localY);
-    bestColor *= scanline;
 
-    outTex.write(float4(bestColor, 1.0f), gid);
+    outTex.write(float4(col * scanline, 1.0f), gid);
 }

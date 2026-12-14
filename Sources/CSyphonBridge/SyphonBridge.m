@@ -1,5 +1,7 @@
+// Sources/CSyphonBridge/SyphonBridge.m
 #import "CSyphonBridge.h"
 #import <objc/runtime.h>
+#import <os/lock.h>
 
 /// Exact ABI protocol matching official SyphonMetalServer.h (BSD-2)
 @protocol VCSyphonMetalServerAPI <NSObject>
@@ -15,6 +17,7 @@
 @end
 
 @implementation VCSyphonServer {
+    os_unfair_lock _lock;
     id<VCSyphonMetalServerAPI> _server;
 }
 
@@ -53,6 +56,7 @@
                         frameworkPath:(nullable NSString *)frameworkPath {
     self = [super init];
     if (!self) return nil;
+    _lock = OS_UNFAIR_LOCK_INIT;
 
     if (![VCSyphonServer ensureFrameworkLoaded:frameworkPath]) {
         return nil;
@@ -70,7 +74,10 @@
 }
 
 - (BOOL)hasClients {
-    return _server ? _server.hasClients : NO;
+    os_unfair_lock_lock(&_lock);
+    id<VCSyphonMetalServerAPI> server = _server;
+    os_unfair_lock_unlock(&_lock);
+    return server ? server.hasClients : NO;
 }
 
 - (void)publishTexture:(id<MTLTexture>)texture
@@ -78,18 +85,26 @@
                  width:(NSUInteger)width
                 height:(NSUInteger)height
                flipped:(BOOL)flipped {
-    if (!_server) return;
+    os_unfair_lock_lock(&_lock);
+    id<VCSyphonMetalServerAPI> server = _server;
+    os_unfair_lock_unlock(&_lock);
+
+    if (!server) return;
     NSRect region = NSMakeRect(0.0, 0.0, (CGFloat)width, (CGFloat)height);
-    [_server publishFrameTexture:texture
-                 onCommandBuffer:commandBuffer
-                     imageRegion:region
-                         flipped:flipped];
+    [server publishFrameTexture:texture
+                onCommandBuffer:commandBuffer
+                    imageRegion:region
+                        flipped:flipped];
 }
 
 - (void)stop {
-    if (_server) {
-        [_server stop];
-        _server = nil;
+    os_unfair_lock_lock(&_lock);
+    id<VCSyphonMetalServerAPI> server = _server;
+    _server = nil;
+    os_unfair_lock_unlock(&_lock);
+
+    if (server) {
+        [server stop];
     }
 }
 

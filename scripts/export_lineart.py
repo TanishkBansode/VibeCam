@@ -127,6 +127,9 @@ def main():
         traced = torch.jit.trace(wrapper, example)
 
     print(f"[export_lineart] Converting to CoreML MLProgram FP16 ({W}x{H})...")
+    precision = ct.transform.FP16ComputePrecision(
+        op_selector=lambda op: op.op_type not in {"instance_norm", "reduce_mean", "reduce_sum"}
+    )
     mlmodel = ct.convert(
         traced,
         inputs=[
@@ -141,7 +144,7 @@ def main():
             ct.TensorType(name="lineart", dtype=np.float16)
         ],
         convert_to="mlprogram",
-        compute_precision=ct.precision.FLOAT16,
+        compute_precision=precision,
         minimum_deployment_target=ct.target.macOS14,
     )
 
