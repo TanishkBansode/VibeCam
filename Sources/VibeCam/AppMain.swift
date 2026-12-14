@@ -336,7 +336,7 @@ struct ContentView: View {
                         .pickerStyle(.segmented)
                         .frame(width: 280)
 
-                        Button("Look: \(state.palette.displayName) [P]") {
+                        Button("Look: \(state.palette.lookName(for: state.mode)) [P]") {
                             state.cyclePalette()
                         }
 
@@ -486,7 +486,7 @@ struct MenuBarControls: View {
 
         Picker("Look / Palette", selection: $state.palette) {
             ForEach(PalettePreset.allCases) { p in
-                Text(p.displayName).tag(p)
+                Text(p.lookName(for: state.mode)).tag(p)
             }
         }
 

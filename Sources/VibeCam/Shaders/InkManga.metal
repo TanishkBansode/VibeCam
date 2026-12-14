@@ -1,165 +1,179 @@
 // Sources/VibeCam/Shaders/InkManga.metal
 // (Common.metal prepended automatically by MetalRenderer)
 
-constant float BAYER8[64] = {
-     0.0f/64.0f, 32.0f/64.0f,  8.0f/64.0f, 40.0f/64.0f,  2.0f/64.0f, 34.0f/64.0f, 10.0f/64.0f, 42.0f/64.0f,
-    48.0f/64.0f, 16.0f/64.0f, 56.0f/64.0f, 24.0f/64.0f, 50.0f/64.0f, 18.0f/64.0f, 58.0f/64.0f, 26.0f/64.0f,
-    12.0f/64.0f, 44.0f/64.0f,  4.0f/64.0f, 36.0f/64.0f, 14.0f/64.0f, 46.0f/64.0f,  6.0f/64.0f, 38.0f/64.0f,
-    60.0f/64.0f, 28.0f/64.0f, 52.0f/64.0f, 20.0f/64.0f, 62.0f/64.0f, 30.0f/64.0f, 54.0f/64.0f, 22.0f/64.0f,
-     3.0f/64.0f, 35.0f/64.0f, 11.0f/64.0f, 43.0f/64.0f,  1.0f/64.0f, 33.0f/64.0f,  9.0f/64.0f, 41.0f/64.0f,
-    51.0f/64.0f, 19.0f/64.0f, 59.0f/64.0f, 27.0f/64.0f, 49.0f/64.0f, 17.0f/64.0f, 57.0f/64.0f, 25.0f/64.0f,
-    15.0f/64.0f, 47.0f/64.0f,  7.0f/64.0f, 39.0f/64.0f, 13.0f/64.0f, 45.0f/64.0f,  5.0f/64.0f, 37.0f/64.0f,
-    63.0f/64.0f, 31.0f/64.0f, 55.0f/64.0f, 23.0f/64.0f, 61.0f/64.0f, 29.0f/64.0f, 53.0f/64.0f, 21.0f/64.0f
-};
-
 kernel void ink_manga_composite(
     texture2d<float, access::sample> lumaPaintTex   [[texture(0)]],
     texture2d<float, access::sample> maskTex        [[texture(1)]],
-    texture2d<float, access::sample> faceParseTex   [[texture(2)]],
-    texture2d<float, access::sample> depthNormalTex [[texture(3)]],
-    texture2d<float, access::sample> lineArtTex     [[texture(4)]],
-    texture2d<float, access::write>  outTex         [[texture(5)]],
+    texture2d<float, access::sample> parseA         [[texture(2)]],
+    texture2d<float, access::sample> parseB         [[texture(3)]],
+    texture2d<float, access::sample> depthNormalTex [[texture(4)]],
+    texture2d<float, access::sample> hybridInkTex   [[texture(5)]],
+    texture2d<float, access::sample> tensorTex      [[texture(6)]],
+    texture2d<float, access::write>  outTex         [[texture(7)]],
     constant ShaderParams&           p              [[buffer(0)]],
-    constant float4&                 cropRect       [[buffer(1)]],
+    constant FaceGeomUniforms&       fg             [[buffer(1)]],
     uint2                            gid            [[thread_position_in_grid]]
 ) {
     if (gid.x >= p.srcWidth || gid.y >= p.srcHeight) return;
 
+    float2 px = float2(gid) + 0.5f;
     float2 invRes = 1.0f / float2(p.srcWidth, p.srcHeight);
-    float2 uv = (float2(gid) + 0.5f) * invRes;
+    float2 uv = px * invRes;
     float2 camUV = zoomedCamUV(uv, p);
-
     float2 stepMask = camStepPerOutPixel(p);
     float dxSign = (p.mirror != 0u) ? -1.0f : 1.0f;
 
-    float3 paperCol, midToneCol, inkCol, accentCol;
+    float3 paperCol, toneInkCol, inkCol, accentCol;
     switch (p.paletteIndex % 4u) {
-        case 0:
-            paperCol   = float3(0.90f, 0.92f, 0.97f);
-            midToneCol = float3(0.52f, 0.58f, 0.72f);
-            inkCol     = float3(0.06f, 0.07f, 0.13f);
-            accentCol  = float3(0.38f, 0.72f, 1.00f);
+        case 0: // Shonen Midnight (Crisp Cool Jump Print + Electric Blue Rim)
+            paperCol   = float3(0.94f, 0.95f, 0.98f);
+            toneInkCol = float3(0.32f, 0.36f, 0.48f);
+            inkCol     = float3(0.045f, 0.050f, 0.095f);
+            accentCol  = float3(0.28f, 0.68f, 1.00f);
             break;
-        case 1:
-            paperCol   = float3(0.97f, 0.94f, 0.87f);
-            midToneCol = float3(0.76f, 0.69f, 0.61f);
-            inkCol     = float3(0.09f, 0.07f, 0.08f);
-            accentCol  = float3(0.92f, 0.28f, 0.26f);
-            break;
-        case 2:
-            paperCol   = float3(0.92f, 0.96f, 0.86f);
-            midToneCol = float3(0.56f, 0.66f, 0.50f);
-            inkCol     = float3(0.05f, 0.10f, 0.08f);
-            accentCol  = float3(0.32f, 0.86f, 0.58f);
-            break;
-        default:
+        case 1: // Seinen Crimson (Warm Ivory Paper + Sumi Black + Blood Red Accent)
             paperCol   = float3(0.98f, 0.95f, 0.89f);
-            midToneCol = float3(0.74f, 0.65f, 0.55f);
-            inkCol     = float3(0.12f, 0.09f, 0.08f);
-            accentCol  = float3(0.90f, 0.54f, 0.28f);
+            toneInkCol = float3(0.42f, 0.36f, 0.32f);
+            inkCol     = float3(0.060f, 0.045f, 0.055f);
+            accentCol  = float3(0.92f, 0.20f, 0.22f);
+            break;
+        case 2: // Cyber Emerald (Mint Manga Stock + Deep Pine Ink + Neon Jade Accent)
+            paperCol   = float3(0.93f, 0.97f, 0.90f);
+            toneInkCol = float3(0.26f, 0.40f, 0.32f);
+            inkCol     = float3(0.040f, 0.085f, 0.065f);
+            accentCol  = float3(0.20f, 0.88f, 0.56f);
+            break;
+        default: // Vintage Tankobon (Aged Warm Cream Paper + Sepia Sumi Ink + Amber Accent)
+            paperCol   = float3(0.97f, 0.93f, 0.84f);
+            toneInkCol = float3(0.46f, 0.37f, 0.29f);
+            inkCol     = float3(0.095f, 0.065f, 0.055f);
+            accentCol  = float3(0.92f, 0.50f, 0.18f);
             break;
     }
 
     float L = lumaPaintTex.sample(linearClamp, uv).r;
-
-    float4 fp = sampleFaceParse(faceParseTex, camUV, cropRect, p);
-    float skinP = fp.r;
-    float eyeP  = fp.g;
-    float lipP  = fp.b;
-    float hairP = fp.a;
-    float featP = clamp(eyeP + lipP, 0.0f, 1.0f);
+    float4 t = tensorTex.sample(linearClamp, uv);
+    FaceMasks fm = sampleFaceParseDual(parseA, parseB, camUV, fg, p);
 
     float mask = maskTex.sample(linearClamp, camUV).r;
-    float mL = maskTex.sample(linearClamp, camUV + float2(-2.4f * stepMask.x * dxSign, 0.0f)).r;
-    float mR = maskTex.sample(linearClamp, camUV + float2( 2.4f * stepMask.x * dxSign, 0.0f)).r;
-    float mU = maskTex.sample(linearClamp, camUV + float2(0.0f, -2.4f * stepMask.y)).r;
-    float mD = maskTex.sample(linearClamp, camUV + float2(0.0f,  2.4f * stepMask.y)).r;
+    float mL = maskTex.sample(linearClamp, camUV + float2(-2.2f * stepMask.x * dxSign, 0.0f)).r;
+    float mR = maskTex.sample(linearClamp, camUV + float2( 2.2f * stepMask.x * dxSign, 0.0f)).r;
+    float mU = maskTex.sample(linearClamp, camUV + float2(0.0f, -2.2f * stepMask.y)).r;
+    float mD = maskTex.sample(linearClamp, camUV + float2(0.0f,  2.2f * stepMask.y)).r;
     float smoothMask = (mask * 2.0f + mL + mR + mU + mD) / 6.0f;
-    float fgMask = (p.roomSplit != 0u) ? smoothstep(0.28f, 0.72f, smoothMask) : 1.0f;
-    float silEdge = (p.roomSplit != 0u) ? smoothstep(0.35f, 0.72f, length(float2(mR - mL, mD - mU)) * 1.85f) : 0.0f;
+    float fgMask = (p.roomSplit != 0u) ? smoothstep(0.28f, 0.70f, smoothMask) : 1.0f;
+    float silEdge = (p.roomSplit != 0u) ? smoothstep(0.36f, 0.72f, length(float2(mR - mL, mD - mU)) * 1.90f) : 0.0f;
 
-    float3 N = float3(0.0f, 0.0f, 1.0f);
+    // Hybrid 3D Normal (screen space): Analytic Head Normal + Optional DA3 Depth
+    float3 N = computeAnalyticFaceNormal(camUV, fg, p);
     float prox = 0.5f;
     float tone = L;
+    float3 keyDir = normalize(float3(-0.52f, -0.48f, 0.70f));
+    float ndotl = dot(N, keyDir);
+
     if (p.hasDepth != 0u) {
         float4 dn = depthNormalTex.sample(linearClamp, uv);
-        N = dn.xyz;
+        N = normalize(mix(dn.xyz, N, fm.allSkin * 0.40f));
         prox = dn.w;
+        ndotl = dot(N, keyDir);
         if (p.depthStrength > 0.01f) {
-            float3 keyDir = normalize(float3(-0.52f, -0.48f, 0.70f));
-            float ndotl = dot(N, keyDir);
-            tone = clamp(tone + (ndotl - 0.56f) * 0.20f * p.depthStrength * fgMask * (1.0f - skinP * 0.65f), 0.0f, 1.0f);
+            tone = clamp(tone + (ndotl - 0.56f) * 0.22f * p.depthStrength * fgMask * (1.0f - fm.skin * 0.60f), 0.0f, 1.0f);
         }
     }
 
-    tone = mix(tone, clamp(tone * 0.72f + 0.25f, 0.0f, 1.0f), skinP * 0.80f);
-    tone = mix(tone, clamp(tone * 0.78f + 0.20f, 0.0f, 1.0f), lipP * 0.70f);
+    // Pure Luminous Manga Face Paper: keeps cheeks bright & pristine while allowing crisp nose/chin shadows
+    tone = mix(tone, clamp(tone * 0.68f + 0.32f, 0.0f, 1.0f), fm.skin * 0.85f);
+    tone = mix(tone, clamp(tone * 0.74f + 0.24f, 0.0f, 1.0f), fm.nose * 0.70f);
+    tone = mix(tone, clamp(tone * 0.76f + 0.20f, 0.0f, 1.0f), fm.lips * 0.65f);
+    // Subtle anime/manga under-chin neck shadow tone
+    tone = mix(tone, tone * 0.76f, fm.neck * 0.55f);
 
-    float bgToneScale = (p.roomSplit != 0u) ? mix(0.84f, 1.0f, fgMask) : 1.0f;
+    // Room background gets crisp screentone hierarchy so protagonist jumps off the page
+    float bgToneScale = (p.roomSplit != 0u) ? mix(0.80f, 1.0f, fgMask) : 1.0f;
     if (p.hasDepth != 0u && p.roomSplit != 0u) {
-        bgToneScale *= mix(0.90f, 1.04f, prox);
+        bgToneScale *= mix(0.88f, 1.04f, prox);
     }
-    tone = clamp((tone - 0.5f) * 1.18f + 0.5f, 0.0f, 1.0f) * bgToneScale;
-
-    uint2 dCoord = uint2(gid.x / 2u, gid.y / 2u);
-    float bayer = BAYER8[(dCoord.y & 7u) * 8u + (dCoord.x & 7u)];
-
-    float hatchFreq = 5.5f;
-    float h1 = abs(fract((float(gid.x) + float(gid.y)) / hatchFreq) - 0.5f);
-    float h2 = abs(fract((float(gid.x) - float(gid.y)) / hatchFreq) - 0.5f);
-    float hatchA = 1.0f - smoothstep(0.10f, 0.19f, h1);
-    float hatchB = 1.0f - smoothstep(0.10f, 0.19f, h2);
+    tone = clamp((tone - 0.5f) * 1.24f + 0.5f, 0.0f, 1.0f) * bgToneScale;
 
     float3 col = paperCol;
 
-    float stippleGuard = clamp(1.0f - skinP * 0.74f - eyeP * 0.88f - lipP * 0.78f, 0.0f, 1.0f);
-    float midWeight = smoothstep(0.66f, 0.24f, tone) * stippleGuard;
-    float stippleOn = step(bayer, midWeight * 0.80f);
-    col = mix(col, midToneCol, stippleOn * 0.54f);
+    // 1. AUTHENTIC 45° ROTATED CELL-CENTERED DELETER SCREENTONES (replaces blocky Bayer grid!)
+    float screenPitch = 4.6f;
+    float2 cellUV = halftoneCellCenterUV(px, screenPitch, 0.7071068f, 0.7071068f, invRes);
+    float cellL = lumaPaintTex.sample(linearClamp, cellUV).r;
+    float cellTone = clamp((cellL - 0.5f) * 1.24f + 0.5f, 0.0f, 1.0f) * bgToneScale;
+    // Keep face paper pristine white; allow ultra-delicate screentone ONLY on shadow side of cheeks/neck
+    float toneGuard = clamp(1.0f - fm.skin * 0.86f - fm.eyes * 0.98f - fm.lips * 0.82f - fm.hair * 0.75f, 0.0f, 1.0f);
+    float screenCov = smoothstep(0.68f, 0.22f, cellTone) * toneGuard;
+    float screenDot = halftoneCircle(px, screenPitch, 0.7071068f, 0.7071068f, screenCov, 0.46f);
+    col = mix(col, toneInkCol, screenDot * 0.82f);
 
-    float hatchGuard = clamp(1.0f - skinP * 0.94f - featP * 0.96f, 0.0f, 1.0f);
+    // 2. FINE PEN CROSS-HATCHING IN DEEP SHADOWS (Clothes, Room Shadows, Under-Chin Neck)
+    float hatchFreq = 4.8f;
+    float h1 = abs(fract((px.x + px.y) / hatchFreq) - 0.5f);
+    float h2 = abs(fract((px.x - px.y) / hatchFreq) - 0.5f);
+    float hatchA = 1.0f - smoothstep(0.08f, 0.16f, h1);
+    float hatchB = 1.0f - smoothstep(0.08f, 0.16f, h2);
+
+    float hatchGuard = clamp(1.0f - fm.skin * 0.94f - fm.feat * 0.96f - fm.hair * 0.70f, 0.0f, 1.0f);
     float shadowHatch = smoothstep(0.36f, 0.14f, tone) * hatchGuard;
-    col = mix(col, inkCol, hatchA * shadowHatch * 0.82f);
+    float deepHatch   = smoothstep(0.20f, 0.07f, tone) * hatchGuard;
+    col = mix(col, inkCol, hatchA * shadowHatch * 0.86f);
+    col = mix(col, inkCol, hatchB * deepHatch * 0.90f);
 
-    float deepHatch = smoothstep(0.20f, 0.07f, tone) * hatchGuard;
-    col = mix(col, inkCol, hatchB * deepHatch * 0.88f);
+    // 3. ICONIC MANGA HAIR: Sumi Black + Flow-Aligned White "Angel-Ring" Gloss Sheen!
+    //    Instead of a muddy gray blob, renders bold glossy black ink with razor-sharp white strand streaks!
+    if (fm.hair > 0.08f) {
+        float hairDark = smoothstep(0.44f, 0.18f, L);
+        // Project pixel along perpendicular of hair strand tangent to carve thin crisp ink strands!
+        float2 strandNormal = float2(-t.y, t.x);
+        float strandCoord = dot(px, strandNormal) * 0.42f;
+        float strandFiber = 0.5f + 0.5f * sin(strandCoord + sin(dot(px, t.xy) * 0.06f) * 1.4f);
+        // Gloss sheen band appears in mid-bright highlights of hair!
+        float sheenBand = smoothstep(0.24f, 0.42f, L) * smoothstep(0.76f, 0.46f, L);
+        float whiteSheen = smoothstep(0.38f, 0.62f, sheenBand * (0.65f + 0.70f * strandFiber));
+        float hairInkAmt = clamp(hairDark * (1.0f - whiteSheen * 0.92f), 0.0f, 1.0f);
+        float3 mangaHair = mix(paperCol, inkCol, hairInkAmt);
+        // Add crisp ink strand lines even inside bright hair highlights
+        float brightStrands = (1.0f - smoothstep(0.18f, 0.34f, abs(fract(strandCoord * 0.16f) - 0.5f))) * smoothstep(0.30f, 0.70f, t.z) * (1.0f - whiteSheen);
+        mangaHair = mix(mangaHair, inkCol, brightStrands * 0.55f);
+        col = mix(col, mangaHair, fm.hair * 0.94f);
+    }
 
-    float blackThresh = mix(0.13f, 0.24f, hairP);
-    float solidBlack = smoothstep(blackThresh, 0.045f, tone) * (1.0f - skinP * 0.92f);
+    // 4. Solid Sumi Black Pools in deepest non-skin shadows + crisp dark manga eyes & eyebrows!
+    float solidBlack = smoothstep(0.12f, 0.045f, tone) * (1.0f - fm.skin * 0.95f) * (1.0f - fm.hair);
     col = mix(col, inkCol, solidBlack);
 
-    float artistInk = 0.0f;
-    if (p.hasLineArt != 0u) {
-        float rawLine = lineArtTex.sample(linearClamp, camUV).r;
-        float contrastNorm = clamp((p.inkContrast - 0.3f) / 1.1f, 0.0f, 1.0f);
-        float lo = mix(0.24f, 0.08f, contrastNorm);
-        float hi = lo + 0.32f;
-        float lineStrength = smoothstep(lo, hi, rawLine);
-
-        float featureBoost = mix(1.0f, 1.25f, featP);
-        float fgBoost = (p.roomSplit != 0u) ? mix(0.70f, 1.0f, fgMask) : 1.0f;
-        artistInk = clamp(lineStrength * featureBoost * fgBoost, 0.0f, 1.0f);
-    } else {
-        float lBlur = (
-            lumaPaintTex.sample(linearClamp, uv + float2(-1.5f,  0.0f) * invRes).r +
-            lumaPaintTex.sample(linearClamp, uv + float2( 1.5f,  0.0f) * invRes).r +
-            lumaPaintTex.sample(linearClamp, uv + float2( 0.0f, -1.5f) * invRes).r +
-            lumaPaintTex.sample(linearClamp, uv + float2( 0.0f,  1.5f) * invRes).r
-        ) * 0.25f;
-        artistInk = (1.0f - smoothstep(-0.040f, -0.008f, L - 0.984f * lBlur)) * max(1.0f - skinP * 0.65f, featP * 0.95f);
+    // Crisp Manga Eyes: pure white sclera + ink-dark pupil/iris + sparkling catchlight preserved from PortraitPrep!
+    if (fm.eyes > 0.15f) {
+        float eyeInk = smoothstep(0.36f, 0.16f, L);
+        float eyeSparkle = smoothstep(0.76f, 0.90f, L);
+        float3 mangaEye = mix(paperCol, inkCol, eyeInk * (1.0f - eyeSparkle));
+        col = mix(col, mangaEye, fm.eyes * 0.92f);
+    }
+    if (fm.brows > 0.20f) {
+        float browInk = smoothstep(0.46f, 0.22f, L);
+        col = mix(col, inkCol, browInk * fm.brows * 0.85f);
     }
 
-    float silWeight = (p.hasLineArt != 0u) ? 0.0f : 0.72f;
-    float totalInk = clamp(max(artistInk, silEdge * silWeight) * p.outlineStrength, 0.0f, 1.0f);
+    // 5. NATIVE 720p G-PEN HYBRID INK (Flow-XDoG + Ridge-Thinned Informative Drawings!)
+    float4 inkSample = hybridInkTex.sample(linearClamp, uv);
+    float gPenInk = inkSample.r;
+    float fgInkBoost = (p.roomSplit != 0u) ? mix(0.68f, 1.0f, fgMask) : 1.0f;
+    float featInkBoost = mix(1.0f, 1.22f, clamp(fm.eyes + fm.brows + fm.lips + fm.glasses, 0.0f, 1.0f));
+    float silWeight = (p.hasLineArt != 0u) ? 0.35f : 0.78f;
+    float totalInk = clamp(max(gPenInk * fgInkBoost * featInkBoost, silEdge * silWeight) * p.outlineStrength, 0.0f, 1.0f);
     col = mix(col, inkCol, totalInk);
 
+    // 6. Optional Graphic Color Accent Rim
     if (p.hasDepth != 0u && p.depthStrength > 0.05f && p.rimStrength > 0.05f) {
-        float grazing = pow(clamp(1.0f - N.z, 0.0f, 1.0f), 1.9f) * clamp(-N.x, 0.0f, 1.0f);
-        float accentMask = smoothstep(0.18f, 0.55f, grazing) * fgMask * (1.0f - totalInk * 0.7f) * (1.0f - skinP * 0.65f);
-        col = mix(col, accentCol, accentMask * p.rimStrength * 0.65f);
+        float grazing = pow(clamp(1.0f - N.z, 0.0f, 1.0f), 1.8f) * clamp(-N.x, 0.0f, 1.0f);
+        float accentMask = smoothstep(0.20f, 0.52f, grazing) * fgMask * (1.0f - totalInk * 0.75f) * (1.0f - fm.skin * 0.72f);
+        col = mix(col, accentCol, accentMask * p.rimStrength * 0.72f);
     }
 
-    float fiber = (hash21(floor(float2(gid) * 0.5f)) - 0.5f) * (0.022f * (1.0f - skinP * 0.65f));
+    // Subtle matte manga manuscript paper grain
+    float fiber = (hash21(floor(px * 0.5f)) - 0.5f) * (0.018f * (1.0f - fm.skin * 0.72f));
     col = clamp(col + fiber, 0.0f, 1.0f);
 
     outTex.write(float4(col, 1.0f), gid);

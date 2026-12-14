@@ -20,13 +20,16 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         var faceParsePrepPSO: MTLComputePipelineState?
         var faceParseFeatherPSO: MTLComputePipelineState?
         var temporalSmoothPSO: MTLComputePipelineState?
+        var portraitBilateralHPSO: MTLComputePipelineState?
         var portraitPrepPSO: MTLComputePipelineState?
         var depthPrepPSO: MTLComputePipelineState?
         var cozyPaletteInitPSO: MTLComputePipelineState?
         var pixelOEPrepPSO: MTLComputePipelineState?
         var cozyCellsPSO: MTLComputePipelineState?
+        var cozyStabilizePSO: MTLComputePipelineState?
         var cozyPresentPSO: MTLComputePipelineState?
         var spiderTensorPSO: MTLComputePipelineState?
+        var hybridInkPSO: MTLComputePipelineState?
         var spiderKuwaharaPSO: MTLComputePipelineState?
         var inkKuwaharaLumaPSO: MTLComputePipelineState?
         var spiderCompositePSO: MTLComputePipelineState?
@@ -60,25 +63,34 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private let width = 1280
     private let height = 720
 
-    // Face parsing 512x512 rgba8Unorm (raw -> feathered)
-    private var faceParseRawTex: MTLTexture!
-    private var faceParseSmoothTex: MTLTexture!
+    // Dual 512x512 rgba8Unorm face parsing textures (A=Skin/Nose/Neck/Hair, B=Eyes/Brows/Lips/Glasses)
+    private var faceParseRawTexA: MTLTexture!
+    private var faceParseRawTexB: MTLTexture!
+    private var faceParseSmoothTexA: MTLTexture!
+    private var faceParseSmoothTexB: MTLTexture!
 
-    // Temporal EMA ping-pong pairs (512x288 person mask, 512x288 neural line art)
+    // Temporal EMA ping-pong pairs (512x288 person mask, 512x288 neural line art, 640x360 cozy pixel grid)
     private var maskSmoothPair: [MTLTexture] = []
     private var lineSmoothPair: [MTLTexture] = []
+    private var cozyCellPair: [MTLTexture] = []
     private var maskPingIdx = 0
     private var linePingIdx = 0
+    private var cozyPingIdx = 0
     private var hasValidMaskHistory = false
     private var hasValidLineHistory = false
+    private var hasValidCozyHistory = false
+    private var lastCozyPalette: UInt32 = 99
+    private var lastCozyPixelSize: Float = -1.0
     private var needsIdleWakeReset = false
 
     // Main working textures
+    private var portraitHorizTex: MTLTexture!
     private var prepCamTex: MTLTexture!
-    private var workTexA: MTLTexture!
-    private var workTexB: MTLTexture!
-    private var cozyCellTex: MTLTexture!      // 640x360 rgba8Unorm coarse pixel grid
-    private var depthNormalTex: MTLTexture!   // 640x360 rgba16Float (4x cheaper than 720p)
+    private var workTexA: MTLTexture!        // 1280x720 rgba16Float (Tensor or PixelOE prep)
+    private var workTexB: MTLTexture!        // 1280x720 rgba8Unorm  (Kuwahara paint / luma paint)
+    private var hybridInkTex: MTLTexture!    // 1280x720 r8Unorm     (720p Flow-XDoG + Neural Ink)
+    private var cozyCellRawTex: MTLTexture!  // 640x360  rgba8Unorm  (CozyPixel raw quantized grid)
+    private var depthNormalTex: MTLTexture!  // 640x360  rgba16Float (3D DA3 normals)
 
     // Triple-buffered 1280x720 outputs (zero display/compute contention)
     private var outputTextures: [MTLTexture] = []
@@ -161,7 +173,6 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     }
 
     private func allocateTextures() {
-        // 512x512 rgba8Unorm face parse masks (2x smaller than rgba16Float)
         let parseDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba8Unorm,
             width: FaceParsingEngine.inputSize,
@@ -170,10 +181,11 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         )
         parseDesc.usage = [.shaderRead, .shaderWrite]
         parseDesc.storageMode = .private
-        faceParseRawTex = device.makeTexture(descriptor: parseDesc)!
-        faceParseSmoothTex = device.makeTexture(descriptor: parseDesc)!
+        faceParseRawTexA    = device.makeTexture(descriptor: parseDesc)!
+        faceParseRawTexB    = device.makeTexture(descriptor: parseDesc)!
+        faceParseSmoothTexA = device.makeTexture(descriptor: parseDesc)!
+        faceParseSmoothTexB = device.makeTexture(descriptor: parseDesc)!
 
-        // Temporal smooth ping-pong textures (exact 16:9 512x288 for both mask and line art)
         let maskTempDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .r8Unorm,
             width: 512,
@@ -208,8 +220,19 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         )
         color8Desc.usage = [.shaderRead, .shaderWrite]
         color8Desc.storageMode = .private
-        prepCamTex = device.makeTexture(descriptor: color8Desc)!
-        workTexB = device.makeTexture(descriptor: color8Desc)!
+        portraitHorizTex = device.makeTexture(descriptor: color8Desc)!
+        prepCamTex       = device.makeTexture(descriptor: color8Desc)!
+        workTexB         = device.makeTexture(descriptor: color8Desc)!
+
+        let ink8Desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        ink8Desc.usage = [.shaderRead, .shaderWrite]
+        ink8Desc.storageMode = .private
+        hybridInkTex = device.makeTexture(descriptor: ink8Desc)!
 
         let tensor16Desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba16Float,
@@ -239,9 +262,12 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         )
         cellDesc.usage = [.shaderRead, .shaderWrite]
         cellDesc.storageMode = .private
-        cozyCellTex = device.makeTexture(descriptor: cellDesc)!
+        cozyCellRawTex = device.makeTexture(descriptor: cellDesc)!
+        cozyCellPair = [
+            device.makeTexture(descriptor: cellDesc)!,
+            device.makeTexture(descriptor: cellDesc)!
+        ]
 
-        // Triple-buffered BGRA8 outputs
         let outDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .bgra8Unorm,
             width: width,
@@ -270,7 +296,6 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         )
     }
 
-    /// Square 16x16 threadgroups maximize L1 2D texture cache locality on Apple Silicon GPUs.
     private func threadgroupSize(for pso: MTLComputePipelineState) -> MTLSize {
         if pso.maxTotalThreadsPerThreadgroup >= 256 {
             return MTLSize(width: 16, height: 16, depth: 1)
@@ -325,20 +350,23 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             let blitLib     = try device.makeLibrary(source: blitSrc, options: nil)
 
             var next = Pipelines()
-            next.faceParsePrepPSO     = try device.makeComputePipelineState(function: try loadFunction("face_parse_logits", from: parseLib))
-            next.faceParseFeatherPSO  = try device.makeComputePipelineState(function: try loadFunction("face_parse_feather", from: parseLib))
-            next.temporalSmoothPSO    = try device.makeComputePipelineState(function: try loadFunction("temporal_smooth_r", from: temporalLib))
-            next.portraitPrepPSO      = try device.makeComputePipelineState(function: try loadFunction("portrait_frequency_prep", from: portraitLib))
-            next.depthPrepPSO         = try device.makeComputePipelineState(function: try loadFunction("depth_to_normals", from: depthLib))
-            next.cozyPaletteInitPSO   = try device.makeComputePipelineState(function: try loadFunction("cozy_precompute_palettes", from: cozyLib))
-            next.pixelOEPrepPSO       = try device.makeComputePipelineState(function: try loadFunction("pixeloe_preprocess", from: cozyLib))
-            next.cozyCellsPSO         = try device.makeComputePipelineState(function: try loadFunction("cozy_pixel_cells", from: cozyLib))
-            next.cozyPresentPSO       = try device.makeComputePipelineState(function: try loadFunction("cozy_pixel_present", from: cozyLib))
-            next.spiderTensorPSO      = try device.makeComputePipelineState(function: try loadFunction("spider_structure_tensor", from: spiderLib))
-            next.spiderKuwaharaPSO    = try device.makeComputePipelineState(function: try loadFunction("spider_kuwahara", from: spiderLib))
-            next.inkKuwaharaLumaPSO   = try device.makeComputePipelineState(function: try loadFunction("ink_kuwahara_luma", from: spiderLib))
-            next.spiderCompositePSO   = try device.makeComputePipelineState(function: try loadFunction("spider_composite", from: spiderLib))
-            next.inkMangaCompositePSO = try device.makeComputePipelineState(function: try loadFunction("ink_manga_composite", from: inkLib))
+            next.faceParsePrepPSO      = try device.makeComputePipelineState(function: try loadFunction("face_parse_logits", from: parseLib))
+            next.faceParseFeatherPSO   = try device.makeComputePipelineState(function: try loadFunction("face_parse_feather_dual", from: parseLib))
+            next.temporalSmoothPSO     = try device.makeComputePipelineState(function: try loadFunction("temporal_smooth_r", from: temporalLib))
+            next.portraitBilateralHPSO = try device.makeComputePipelineState(function: try loadFunction("portrait_bilateral_h", from: portraitLib))
+            next.portraitPrepPSO       = try device.makeComputePipelineState(function: try loadFunction("portrait_protagonist_prep", from: portraitLib))
+            next.depthPrepPSO          = try device.makeComputePipelineState(function: try loadFunction("depth_to_normals", from: depthLib))
+            next.cozyPaletteInitPSO    = try device.makeComputePipelineState(function: try loadFunction("cozy_precompute_palettes", from: cozyLib))
+            next.pixelOEPrepPSO        = try device.makeComputePipelineState(function: try loadFunction("pixeloe_preprocess", from: cozyLib))
+            next.cozyCellsPSO          = try device.makeComputePipelineState(function: try loadFunction("cozy_pixel_cells", from: cozyLib))
+            next.cozyStabilizePSO      = try device.makeComputePipelineState(function: try loadFunction("cozy_pixel_stabilize", from: cozyLib))
+            next.cozyPresentPSO        = try device.makeComputePipelineState(function: try loadFunction("cozy_pixel_present", from: cozyLib))
+            next.spiderTensorPSO       = try device.makeComputePipelineState(function: try loadFunction("spider_structure_tensor", from: spiderLib))
+            next.hybridInkPSO          = try device.makeComputePipelineState(function: try loadFunction("hybrid_ink_xdog", from: spiderLib))
+            next.spiderKuwaharaPSO     = try device.makeComputePipelineState(function: try loadFunction("spider_kuwahara8", from: spiderLib))
+            next.inkKuwaharaLumaPSO    = try device.makeComputePipelineState(function: try loadFunction("ink_kuwahara8_luma", from: spiderLib))
+            next.spiderCompositePSO    = try device.makeComputePipelineState(function: try loadFunction("spider_composite", from: spiderLib))
+            next.inkMangaCompositePSO  = try device.makeComputePipelineState(function: try loadFunction("ink_manga_composite", from: inkLib))
 
             let rpd = MTLRenderPipelineDescriptor()
             rpd.vertexFunction = try loadFunction("display_vertex", from: blitLib)
@@ -346,9 +374,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             rpd.colorAttachments[0].pixelFormat = .bgra8Unorm
             next.displayPSO = try device.makeRenderPipelineState(descriptor: rpd)
 
-            // One-shot 64-thread OKLab palette precomputation into an immutable per-pipeline buffer
+            // One-shot 128-thread (32x4) OKLab + Sel-Out precomputation into private GPU constant buffer
             let newPaletteBuf = device.makeBuffer(
-                length: 4 * 16 * MemoryLayout<SIMD4<Float>>.stride,
+                length: 4 * 32 * MemoryLayout<SIMD4<Float>>.stride,
                 options: .storageModePrivate
             )!
             if let initPSO = next.cozyPaletteInitPSO,
@@ -356,8 +384,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                let enc = cb.makeComputeCommandEncoder() {
                 enc.setComputePipelineState(initPSO)
                 enc.setBuffer(newPaletteBuf, offset: 0, index: 0)
-                enc.dispatchThreads(MTLSize(width: 16, height: 4, depth: 1),
-                                    threadsPerThreadgroup: MTLSize(width: 16, height: 4, depth: 1))
+                enc.dispatchThreadgroups(MTLSize(width: 1, height: 1, depth: 1),
+                                         threadsPerThreadgroup: MTLSize(width: 32, height: 4, depth: 1))
                 enc.endEncoding()
                 cb.commit()
                 cb.waitUntilCompleted()
@@ -366,10 +394,13 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
 
             let compiled = next
             psoLock.withLock { $0 = compiled }
-            configLock.withLock { $0.forceNextFrame = true }
+            configLock.withLock {
+                $0.forceNextFrame = true
+                $0.resetTemporal = true
+            }
 
-            print("[MetalRenderer] Hot-loaded all shaders + precomputed OKLab palettes cleanly.")
-            print("[MetalRenderer] Max threads/TG -> Tensor(SMEM): \(compiled.spiderTensorPSO?.maxTotalThreadsPerThreadgroup ?? 0), SpiderKuwahara: \(compiled.spiderKuwaharaPSO?.maxTotalThreadsPerThreadgroup ?? 0), InkLumaKuwahara: \(compiled.inkKuwaharaLumaPSO?.maxTotalThreadsPerThreadgroup ?? 0), CozyCells: \(compiled.cozyCellsPSO?.maxTotalThreadsPerThreadgroup ?? 0)")
+            print("[MetalRenderer] Hot-loaded v2 shaders + 4x32 OKLab/Sel-Out palettes cleanly.")
+            print("[MetalRenderer] Max threads/TG -> Tensor(SMEM): \(compiled.spiderTensorPSO?.maxTotalThreadsPerThreadgroup ?? 0), HybridInk: \(compiled.hybridInkPSO?.maxTotalThreadsPerThreadgroup ?? 0), Kuwahara8: \(compiled.spiderKuwaharaPSO?.maxTotalThreadsPerThreadgroup ?? 0), InkKuw8: \(compiled.inkKuwaharaLumaPSO?.maxTotalThreadsPerThreadgroup ?? 0), SpiderComp: \(compiled.spiderCompositePSO?.maxTotalThreadsPerThreadgroup ?? 0)")
         } catch {
             print("[MetalRenderer] Shader reload failed (keeping previous working pipelines):\n\(error)")
         }
@@ -446,13 +477,12 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             return copy
         }
 
-        // ACTIVE-CONSUMER POWER GATE:
-        // If preview is closed AND OBS is not connected -> 0% GPU, 0% ANE!
         let hasActiveConsumer = snapshot.isPreviewVisible || hasSyphonClients
         guard hasActiveConsumer else {
             needsIdleWakeReset = true
             hasValidMaskHistory = false
             hasValidLineHistory = false
+            hasValidCozyHistory = false
             lastRenderTime = 0
             smoothFps = 0
             telemetryLock.withLock { $0.isIdlePaused = true; $0.fps = 0 }
@@ -471,17 +501,18 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         if resetTracker {
             hasValidMaskHistory = false
             hasValidLineHistory = false
+            hasValidCozyHistory = false
         }
 
         // TRUE 4-WAY PARALLEL FRAME-LOCKED STAGE (0.0 ms spatial drift!):
-        // FaceRect -> FaceTracker -> BiSeNet runs in parallel with LineArt, DA3, and PersonSeg!
+        // Landmarks -> FaceTracker -> BiSeNet runs in parallel with LineArt, DA3, and PersonSeg!
         let needSeg = snapshot.params.roomSplit != 0
         let runParse = faceParsingEngine.isReady
         let runLineArt = (snapshot.params.mode != VibeMode.cozyPixel.rawValue) && lineArtEngine.isReady
         let runDA3 = snapshot.depthEnabled && depthEngine.isReady
 
-        let parseResultBox = OSAllocatedUnfairLock<(FaceParseResult, Float)>(
-            initialState: (FaceParseResult(valid: false, cropRect: .zero, parseUniforms: ParseUniforms(), inferenceMs: 0), 0.0)
+        let parseResultBox = OSAllocatedUnfairLock<(FaceParseResult, Float, FaceGeomUniforms)>(
+            initialState: (FaceParseResult(valid: false, cropRect: .zero, parseUniforms: ParseUniforms(), inferenceMs: 0), 0.0, FaceGeomUniforms())
         )
         let lineArtResultBox = OSAllocatedUnfairLock<LineArtInferenceResult>(
             initialState: LineArtInferenceResult(valid: false, inferenceMs: 0)
@@ -493,26 +524,27 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         let group = DispatchGroup()
         let sendablePB = SendablePixelBuffer(buffer: pixelBuffer)
 
-        if runParse {
-            group.enter()
-            parseQueue.async { [weak self] in
-                defer { group.leave() }
-                guard let self else { return }
-                if resetTracker {
-                    self.faceTracker.reset()
-                }
-                let rawBox = self.vision.detectFaceRectSync(pixelBuffer: sendablePB.buffer)
-                let tracked = self.faceTracker.update(detected: rawBox, now: now)
-                if let stableRect = tracked.rect {
-                    let res = self.faceParsingEngine.inferSync(pixelBuffer: sendablePB.buffer, faceBBoxVision: stableRect)
-                    parseResultBox.withLock { $0 = (res, tracked.fadeWeight) }
-                }
+        // Always run fast ANE face landmarks (~1.5 ms) so eye catchlights & analytic 3D normal work immediately!
+        group.enter()
+        parseQueue.async { [weak self] in
+            defer { group.leave() }
+            guard let self else { return }
+            if resetTracker {
+                self.faceTracker.reset()
             }
-        } else if resetTracker {
-            group.enter()
-            parseQueue.async { [weak self] in
-                defer { group.leave() }
-                self?.faceTracker.reset()
+            let rawDet = self.vision.detectFaceLandmarksSync(pixelBuffer: sendablePB.buffer)
+            let tracked = self.faceTracker.update(detected: rawDet, now: now)
+            if runParse, let stableRect = tracked.rect {
+                let res = self.faceParsingEngine.inferSync(pixelBuffer: sendablePB.buffer, faceBBoxVision: stableRect)
+                var updatedGeom = tracked.geom
+                updatedGeom.cropRect = res.cropRect
+                let finalGeom = updatedGeom
+                parseResultBox.withLock { $0 = (res, tracked.fadeWeight, finalGeom) }
+            } else {
+                let fallbackGeom = tracked.geom
+                parseResultBox.withLock {
+                    $0 = (FaceParseResult(valid: false, cropRect: .zero, parseUniforms: ParseUniforms(), inferenceMs: 0), tracked.fadeWeight, fallbackGeom)
+                }
             }
         }
 
@@ -539,7 +571,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         let personMaskBuf = needSeg ? vision.segmentPersonSync(pixelBuffer: pixelBuffer) : nil
         group.wait()
 
-        let (parseResult, faceFade) = parseResultBox.withLock { $0 }
+        let (parseResult, faceFade, faceGeomInit) = parseResultBox.withLock { $0 }
         let lineArtResult = lineArtResultBox.withLock { $0 }
         let depthResult = depthResultBox.withLock { $0 }
 
@@ -572,6 +604,14 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         let camW = Float(max(1, CVPixelBufferGetWidth(pixelBuffer)))
         let camH = Float(max(1, CVPixelBufferGetHeight(pixelBuffer)))
 
+        // Invalidate CozyPixel temporal history cleanly if palette, pixelSize, or mode changed
+        let isCozyMode = (snapshot.params.mode == VibeMode.cozyPixel.rawValue)
+        if !isCozyMode
+            || snapshot.params.paletteIndex != lastCozyPalette
+            || abs(snapshot.params.pixelSize - lastCozyPixelSize) > 0.01 {
+            hasValidCozyHistory = false
+        }
+
         var uniformCopy = snapshot.params
         uniformCopy.time = Float(now - startTime)
         uniformCopy.srcWidth = UInt32(width)
@@ -583,9 +623,9 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         uniformCopy.hasLineArt = lineArtResult.valid ? 1 : 0
         uniformCopy.camAspect = camW / camH
         uniformCopy.faceParseFade = faceFade
-        uniformCopy.hasTemporalPrev = (hasValidMaskHistory || hasValidLineHistory) ? 1 : 0
+        uniformCopy.hasTemporalPrev = (isCozyMode && hasValidCozyHistory) ? 1 : 0
 
-        var cropRectCopy = parseResult.cropRect
+        var faceGeomCopy = faceGeomInit
         var parseUniformCopy = parseResult.parseUniforms
 
         let writeIndex = nextOutputWriteIndex
@@ -598,7 +638,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         var activeLineTex: MTLTexture = lineArtEngine.lineArtTex
 
         if let encoder = commandBuffer.makeComputeCommandEncoder() {
-            // Pass 0A: FaceParsing Decode + Single 512x512 Feather (~0.15 ms total)
+            // Pass 0A: Dual 8-Ch FaceParsing Decode + Differential Feathering (512x512, ~0.16 ms)
             if parseResult.valid,
                let parsePSO = psos.faceParsePrepPSO,
                let featherPSO = psos.faceParseFeatherPSO {
@@ -606,12 +646,15 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encoder.setComputePipelineState(parsePSO)
                 encoder.setBuffer(faceParsingEngine.logitsBuffer, offset: 0, index: 0)
                 encoder.setBytes(&parseUniformCopy, length: MemoryLayout<ParseUniforms>.stride, index: 1)
-                encoder.setTexture(faceParseRawTex, index: 0)
+                encoder.setTexture(faceParseRawTexA, index: 0)
+                encoder.setTexture(faceParseRawTexB, index: 1)
                 encoder.dispatchThreads(parseGrid, threadsPerThreadgroup: threadgroupSize(for: parsePSO))
 
                 encoder.setComputePipelineState(featherPSO)
-                encoder.setTexture(faceParseRawTex, index: 0)
-                encoder.setTexture(faceParseSmoothTex, index: 1)
+                encoder.setTexture(faceParseRawTexA, index: 0)
+                encoder.setTexture(faceParseRawTexB, index: 1)
+                encoder.setTexture(faceParseSmoothTexA, index: 2)
+                encoder.setTexture(faceParseSmoothTexB, index: 3)
                 encoder.dispatchThreads(parseGrid, threadsPerThreadgroup: threadgroupSize(for: featherPSO))
             }
 
@@ -670,14 +713,23 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 }
             }
 
-            // Pass 0C: Portrait Frequency Separation -> zoomed+mirrored+aspect-cover `prepCamTex`
-            if let portraitPSO = psos.portraitPrepPSO {
+            // Pass 0C: 2-Pass Separable 9x9 Bilateral + Studio Protagonist Portrait Prep (~0.44 ms)
+            if let bilatHPSO = psos.portraitBilateralHPSO,
+               let portraitPSO = psos.portraitPrepPSO {
+                encoder.setComputePipelineState(bilatHPSO)
+                encoder.setTexture(camTex, index: 0)
+                encoder.setTexture(portraitHorizTex, index: 1)
+                encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
+                encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: bilatHPSO))
+
                 encoder.setComputePipelineState(portraitPSO)
                 encoder.setTexture(camTex, index: 0)
-                encoder.setTexture(faceParseSmoothTex, index: 1)
-                encoder.setTexture(prepCamTex, index: 2)
+                encoder.setTexture(portraitHorizTex, index: 1)
+                encoder.setTexture(faceParseSmoothTexA, index: 2)
+                encoder.setTexture(faceParseSmoothTexB, index: 3)
+                encoder.setTexture(prepCamTex, index: 4)
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
-                encoder.setBytes(&cropRectCopy, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                 encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: portraitPSO))
             }
 
@@ -692,44 +744,67 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             }
 
             // Mode Passes
-            if uniformCopy.mode == VibeMode.cozyPixel.rawValue,
+            if isCozyMode,
                let prepPSO = psos.pixelOEPrepPSO,
                let cellsPSO = psos.cozyCellsPSO,
+               let stabPSO = psos.cozyStabilizePSO,
                let presentPSO = psos.cozyPresentPSO,
                let palBuf = psos.paletteLabBuffer {
                 encoder.setComputePipelineState(prepPSO)
                 encoder.setTexture(prepCamTex, index: 0)
-                encoder.setTexture(faceParseSmoothTex, index: 1)
-                encoder.setTexture(workTexA, index: 2)
+                encoder.setTexture(faceParseSmoothTexA, index: 1)
+                encoder.setTexture(faceParseSmoothTexB, index: 2)
+                encoder.setTexture(workTexA, index: 3)
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
-                encoder.setBytes(&cropRectCopy, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                 encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: prepPSO))
 
                 let cell = max(2.0, round(uniformCopy.pixelSize))
-                let gridW = min(cozyCellTex.width, Int(ceil(Float(width) / cell)))
-                let gridH = min(cozyCellTex.height, Int(ceil(Float(height) / cell)))
+                let gridW = min(cozyCellRawTex.width, Int(ceil(Float(width) / cell)))
+                let gridH = min(cozyCellRawTex.height, Int(ceil(Float(height) / cell)))
+                let coarseGrid = MTLSize(width: gridW, height: gridH, depth: 1)
 
                 encoder.setComputePipelineState(cellsPSO)
                 encoder.setTexture(workTexA, index: 0)
                 encoder.setTexture(activeMaskTex, index: 1)
-                encoder.setTexture(faceParseSmoothTex, index: 2)
-                encoder.setTexture(depthNormalTex, index: 3)
-                encoder.setTexture(cozyCellTex, index: 4)
+                encoder.setTexture(faceParseSmoothTexA, index: 2)
+                encoder.setTexture(faceParseSmoothTexB, index: 3)
+                encoder.setTexture(depthNormalTex, index: 4)
+                encoder.setTexture(cozyCellRawTex, index: 5)
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
-                encoder.setBytes(&cropRectCopy, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                 encoder.setBuffer(palBuf, offset: 0, index: 2)
-                encoder.dispatchThreads(
-                    MTLSize(width: gridW, height: gridH, depth: 1),
-                    threadsPerThreadgroup: threadgroupSize(for: cellsPSO)
-                )
+                encoder.dispatchThreads(coarseGrid, threadsPerThreadgroup: threadgroupSize(for: cellsPSO))
+
+                let prevCozy = cozyCellPair[cozyPingIdx]
+                let nextCozyIdx = 1 - cozyPingIdx
+                let nextCozy = cozyCellPair[nextCozyIdx]
+
+                encoder.setComputePipelineState(stabPSO)
+                encoder.setTexture(cozyCellRawTex, index: 0)
+                encoder.setTexture(prevCozy, index: 1)
+                encoder.setTexture(activeMaskTex, index: 2)
+                encoder.setTexture(faceParseSmoothTexA, index: 3)
+                encoder.setTexture(faceParseSmoothTexB, index: 4)
+                encoder.setTexture(nextCozy, index: 5)
+                encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
+                encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
+                encoder.setBuffer(palBuf, offset: 0, index: 2)
+                encoder.dispatchThreads(coarseGrid, threadsPerThreadgroup: threadgroupSize(for: stabPSO))
+
+                cozyPingIdx = nextCozyIdx
+                hasValidCozyHistory = true
+                lastCozyPalette = uniformCopy.paletteIndex
+                lastCozyPixelSize = uniformCopy.pixelSize
 
                 encoder.setComputePipelineState(presentPSO)
-                encoder.setTexture(cozyCellTex, index: 0)
+                encoder.setTexture(nextCozy, index: 0)
                 encoder.setTexture(targetOutputTex, index: 1)
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
                 encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: presentPSO))
-            } else if let tensorPSO = psos.spiderTensorPSO {
-                // Shared-memory 16x16 structure tensor: MUST use uniform dispatchThreadgroups!
+            } else if let tensorPSO = psos.spiderTensorPSO,
+                      let inkHybridPSO = psos.hybridInkPSO {
+                // Pass 1A: Shared-memory 16x16 structure tensor (MUST use dispatchThreadgroups!)
                 let tg16 = MTLSize(width: 16, height: 16, depth: 1)
                 let tgGrid = MTLSize(width: (width + 15) / 16, height: (height + 15) / 16, depth: 1)
                 encoder.setComputePipelineState(tensorPSO)
@@ -738,6 +813,17 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
                 encoder.dispatchThreadgroups(tgGrid, threadsPerThreadgroup: tg16)
 
+                // Pass 1B: Shared 720p Flow-XDoG + Ridge-Thinned Neural LineArt
+                encoder.setComputePipelineState(inkHybridPSO)
+                encoder.setTexture(workTexA, index: 0)
+                encoder.setTexture(activeLineTex, index: 1)
+                encoder.setTexture(faceParseSmoothTexA, index: 2)
+                encoder.setTexture(faceParseSmoothTexB, index: 3)
+                encoder.setTexture(hybridInkTex, index: 4)
+                encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
+                encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
+                encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: inkHybridPSO))
+
                 if uniformCopy.mode == VibeMode.spiderPrint.rawValue,
                    let kuwaharaPSO = psos.spiderKuwaharaPSO,
                    let compPSO = psos.spiderCompositePSO {
@@ -745,42 +831,48 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                     encoder.setTexture(prepCamTex, index: 0)
                     encoder.setTexture(workTexA, index: 1)
                     encoder.setTexture(activeMaskTex, index: 2)
-                    encoder.setTexture(faceParseSmoothTex, index: 3)
-                    encoder.setTexture(workTexB, index: 4)
+                    encoder.setTexture(faceParseSmoothTexA, index: 3)
+                    encoder.setTexture(faceParseSmoothTexB, index: 4)
+                    encoder.setTexture(workTexB, index: 5)
                     encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
-                    encoder.setBytes(&cropRectCopy, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                    encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                     encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: kuwaharaPSO))
 
                     encoder.setComputePipelineState(compPSO)
                     encoder.setTexture(workTexB, index: 0)
                     encoder.setTexture(activeMaskTex, index: 1)
-                    encoder.setTexture(faceParseSmoothTex, index: 2)
-                    encoder.setTexture(depthNormalTex, index: 3)
-                    encoder.setTexture(activeLineTex, index: 4)
-                    encoder.setTexture(targetOutputTex, index: 5)
+                    encoder.setTexture(faceParseSmoothTexA, index: 2)
+                    encoder.setTexture(faceParseSmoothTexB, index: 3)
+                    encoder.setTexture(depthNormalTex, index: 4)
+                    encoder.setTexture(hybridInkTex, index: 5)
+                    encoder.setTexture(workTexA, index: 6)
+                    encoder.setTexture(targetOutputTex, index: 7)
                     encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
-                    encoder.setBytes(&cropRectCopy, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                    encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                     encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: compPSO))
                 } else if let inkLumaPSO = psos.inkKuwaharaLumaPSO,
                           let inkPSO = psos.inkMangaCompositePSO {
                     encoder.setComputePipelineState(inkLumaPSO)
                     encoder.setTexture(workTexA, index: 0)
                     encoder.setTexture(activeMaskTex, index: 1)
-                    encoder.setTexture(faceParseSmoothTex, index: 2)
-                    encoder.setTexture(workTexB, index: 3)
+                    encoder.setTexture(faceParseSmoothTexA, index: 2)
+                    encoder.setTexture(faceParseSmoothTexB, index: 3)
+                    encoder.setTexture(workTexB, index: 4)
                     encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
-                    encoder.setBytes(&cropRectCopy, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                    encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                     encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: inkLumaPSO))
 
                     encoder.setComputePipelineState(inkPSO)
                     encoder.setTexture(workTexB, index: 0)
                     encoder.setTexture(activeMaskTex, index: 1)
-                    encoder.setTexture(faceParseSmoothTex, index: 2)
-                    encoder.setTexture(depthNormalTex, index: 3)
-                    encoder.setTexture(activeLineTex, index: 4)
-                    encoder.setTexture(targetOutputTex, index: 5)
+                    encoder.setTexture(faceParseSmoothTexA, index: 2)
+                    encoder.setTexture(faceParseSmoothTexB, index: 3)
+                    encoder.setTexture(depthNormalTex, index: 4)
+                    encoder.setTexture(hybridInkTex, index: 5)
+                    encoder.setTexture(workTexA, index: 6)
+                    encoder.setTexture(targetOutputTex, index: 7)
                     encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
-                    encoder.setBytes(&cropRectCopy, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                    encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                     encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: inkPSO))
                 }
             }
@@ -804,7 +896,6 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         inFlight.enter()
         commandBuffer.addCompletedHandler { [weak self] cb in
             defer { inFlight.leave() }
-            // Deterministically release CVMetalTextures BEFORE flushing texture cache
             retainedBox.withLock { $0.removeAll(keepingCapacity: false) }
             guard let self else { return }
 
@@ -857,7 +948,6 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 let viewAspect = drawW / drawH
                 let texAspect = Float(width) / Float(height)
 
-                // FIXED: Aspect-FIT (letterbox) so Preview ALWAYS shows 100% of exact OBS Syphon output!
                 var scale = SIMD2<Float>(1.0, 1.0)
                 if viewAspect > texAspect {
                     scale.x = viewAspect / texAspect

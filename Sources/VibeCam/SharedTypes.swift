@@ -45,6 +45,23 @@ enum PalettePreset: UInt32, CaseIterable, Identifiable {
         case .lofiCream:   return "Lo-Fi Cream"
         }
     }
+
+    func lookName(for mode: VibeMode) -> String {
+        switch (mode, self) {
+        case (.cozyPixel, .tokyoNight):    return "Tokyo Lo-Fi 32"
+        case (.cozyPixel, .warmSunset):    return "Golden Hour 32"
+        case (.cozyPixel, .gameBoyWarm):   return "Stardew Oasis 32"
+        case (.cozyPixel, .lofiCream):     return "Espresso Cafe 32"
+        case (.spiderPrint, .tokyoNight):  return "Earth-1610 Brooklyn"
+        case (.spiderPrint, .warmSunset):  return "Earth-65 Gwen"
+        case (.spiderPrint, .gameBoyWarm): return "Mumbattan 70s Pulp"
+        case (.spiderPrint, .lofiCream):   return "Risograph Zine"
+        case (.inkManga, .tokyoNight):     return "Shonen Midnight"
+        case (.inkManga, .warmSunset):     return "Seinen Crimson"
+        case (.inkManga, .gameBoyWarm):    return "Cyber Emerald"
+        case (.inkManga, .lofiCream):      return "Vintage Tankobon"
+        }
+    }
 }
 
 /// Strictly 112 bytes (28 x 4-byte scalars). MUST match Common.metal struct ShaderParams identically.
@@ -61,7 +78,7 @@ struct ShaderParams: Sendable {
 
     var rimStrength: Float = 0.78
     var halftoneScale: Float = 1.0
-    var kuwaharaRadius: Float = 4.0
+    var kuwaharaRadius: Float = 4.2
     var time: Float = 0.0
 
     var srcWidth: UInt32 = 1280
@@ -76,13 +93,23 @@ struct ShaderParams: Sendable {
 
     var dispMax: Float = 2.0
     var inkContrast: Float = 0.85
-    var portraitBeauty: Float = 0.85
+    var portraitBeauty: Float = 0.88
     var hasLineArt: UInt32 = 0
 
     var camAspect: Float = 16.0 / 9.0
     var faceParseFade: Float = 1.0
     var hasTemporalPrev: UInt32 = 0
     var pad0: UInt32 = 0
+}
+
+/// Strictly 80 bytes (5 x SIMD4<Float>, 16-byte aligned). MUST match Common.metal struct FaceGeomUniforms identically.
+/// All coordinates live in raw unmirrored top-left camera UV space [0,1]x[0,1] (matching `zoomedCamUV`).
+struct FaceGeomUniforms: Sendable {
+    var cropRect: SIMD4<Float>      = .zero // (u0, v0, uSize, vSize) of 512x512 BiSeNet square crop
+    var leftEyePupil: SIMD4<Float>  = .zero // (camU, camV, eyeRadiusU, openness 0..1)
+    var rightEyePupil: SIMD4<Float> = .zero // (camU, camV, eyeRadiusU, openness 0..1)
+    var faceAnchor: SIMD4<Float>    = .zero // (noseU, noseV, faceHalfW, faceHalfH)
+    var headPose: SIMD4<Float>      = .zero // (yawRad, rollRad, landmarkWeight 0..1, reserved)
 }
 
 /// Strictly 32 bytes (8 x 4-byte scalars). MUST match FaceParsePrep.metal struct ParseUniforms identically.
