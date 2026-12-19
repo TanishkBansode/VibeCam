@@ -8,9 +8,9 @@ struct ParseUniforms {
     uint channels;
     uint channelStride;
     uint rowStride;
-    uint dataType;     // 0 = Float16, 1 = Float32, 2 = Int32
-    uint isArgmaxed;   // 0 = 19-ch logits (softmax), 1 = class index
-    uint maxElements;  // Bounds guard against logitsBuffer size
+    uint dataType;
+    uint isArgmaxed;
+    uint maxElements;
 };
 
 constexpr sampler parseLinear(coord::normalized, address::clamp_to_edge, filter::linear);
@@ -26,10 +26,6 @@ inline float readElementSafe(const device uchar* raw, uint idx, uint dataType, u
     }
 }
 
-/// Pass 0A-1: Decode BiSeNet 19-class logits/argmax into DUAL 512x512 rgba8Unorm semantic maps:
-///   TexA: R = Face Skin + Ears (1,7,8), G = Nose (10), B = Neck (14), A = Hair + Hat (17,18)
-///   TexB: R = Eyes ONLY (4,5), G = Eyebrows (2,3), B = Lips ONLY (12,13), A = Glasses (6)
-///   Note: Class 11 (inner mouth / teeth) is intentionally excluded from Lips so teeth stay pure!
 kernel void face_parse_logits(
     const device uchar*             rawBuf        [[buffer(0)]],
     constant ParseUniforms&         u             [[buffer(1)]],
@@ -96,9 +92,9 @@ kernel void face_parse_logits(
     faceParseTexB.write(float4(eyesS, browS, lipsS, glasS) * invSum, gid);
 }
 
-/// Pass 0A-2: Differential Feathering baked ONCE at 512x512 (~0.08 ms).
-/// TexA (skin/nose/neck/hair) gets smooth 3.8px feathering;
-/// TexB (eyes/brows/lips/glasses) gets razor-tight 1.3px feathering so eye/lip masks never bleed!
+/// Differential Feathering:
+///  - Skin/Nose/Neck (TexA.rgb): smooth 3.8px circular feather (seamless beauty/tone blending)
+///  - Hair (TexA.a) & Eyes/Brows/Lips/Glasses (TexB): razor-tight 1.4px feather (blocks bright wall bleed!)
 kernel void face_parse_feather_dual(
     texture2d<float, access::sample> rawA    [[texture(0)]],
     texture2d<float, access::sample> rawB    [[texture(1)]],
@@ -117,26 +113,33 @@ kernel void face_parse_feather_dual(
     float fadeY = smoothstep(0.005f, 0.055f, uv.y) * smoothstep(0.995f, 0.945f, uv.y);
     float borderFade = fadeX * fadeY;
 
-    // Soft 9-tap circular feather for TexA (r = 2.6 / 4.2 px)
     float2 rA1 = invRes * 2.6f;
-    float2 rA2 = invRes * 4.2f;
-    float4 sumA = rawA.sample(parseLinear, uv) * 4.0f;
-    sumA += rawA.sample(parseLinear, uv + float2( rA1.x,  0.0f)) * 2.0f;
-    sumA += rawA.sample(parseLinear, uv + float2(-rA1.x,  0.0f)) * 2.0f;
-    sumA += rawA.sample(parseLinear, uv + float2( 0.0f,  rA1.y)) * 2.0f;
-    sumA += rawA.sample(parseLinear, uv + float2( 0.0f, -rA1.y)) * 2.0f;
-    sumA += rawA.sample(parseLinear, uv + float2( rA2.x,  rA2.y));
-    sumA += rawA.sample(parseLinear, uv + float2(-rA2.x,  rA2.y));
-    sumA += rawA.sample(parseLinear, uv + float2( rA2.x, -rA2.y));
-    sumA += rawA.sample(parseLinear, uv + float2(-rA2.x, -rA2.y));
-    smoothA.write((sumA * (1.0f / 16.0f)) * borderFade, gid);
+    float2 rA2 = invRes * 4.0f;
+    float4 cA = rawA.sample(parseLinear, uv);
+    float3 sumSkin = cA.rgb * 4.0f;
+    sumSkin += rawA.sample(parseLinear, uv + float2( rA1.x,  0.0f)).rgb * 2.0f;
+    sumSkin += rawA.sample(parseLinear, uv + float2(-rA1.x,  0.0f)).rgb * 2.0f;
+    sumSkin += rawA.sample(parseLinear, uv + float2( 0.0f,  rA1.y)).rgb * 2.0f;
+    sumSkin += rawA.sample(parseLinear, uv + float2( 0.0f, -rA1.y)).rgb * 2.0f;
+    sumSkin += rawA.sample(parseLinear, uv + float2( rA2.x,  rA2.y)).rgb;
+    sumSkin += rawA.sample(parseLinear, uv + float2(-rA2.x,  rA2.y)).rgb;
+    sumSkin += rawA.sample(parseLinear, uv + float2( rA2.x, -rA2.y)).rgb;
+    sumSkin += rawA.sample(parseLinear, uv + float2(-rA2.x, -rA2.y)).rgb;
 
-    // Razor-tight 5-tap feather for TexB (r = 1.3 px)
-    float2 rB = invRes * 1.3f;
+    // Tight 1.4px feather for Hair + TexB so bright walls never bleed into dark hair edges!
+    float2 rB = invRes * 1.4f;
+    float hairTight = cA.a * 4.0f;
+    hairTight += rawA.sample(parseLinear, uv + float2( rB.x,  0.0f)).a;
+    hairTight += rawA.sample(parseLinear, uv + float2(-rB.x,  0.0f)).a;
+    hairTight += rawA.sample(parseLinear, uv + float2( 0.0f,  rB.y)).a;
+    hairTight += rawA.sample(parseLinear, uv + float2( 0.0f, -rB.y)).a;
+
     float4 sumB = rawB.sample(parseLinear, uv) * 4.0f;
     sumB += rawB.sample(parseLinear, uv + float2( rB.x,  0.0f));
     sumB += rawB.sample(parseLinear, uv + float2(-rB.x,  0.0f));
     sumB += rawB.sample(parseLinear, uv + float2( 0.0f,  rB.y));
     sumB += rawB.sample(parseLinear, uv + float2( 0.0f, -rB.y));
+
+    smoothA.write(float4(sumSkin * (1.0f / 16.0f), hairTight * (1.0f / 8.0f)) * borderFade, gid);
     smoothB.write((sumB * (1.0f / 8.0f)) * borderFade, gid);
 }

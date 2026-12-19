@@ -19,6 +19,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private struct Pipelines: @unchecked Sendable {
         var faceParsePrepPSO: MTLComputePipelineState?
         var faceParseFeatherPSO: MTLComputePipelineState?
+        var sceneStatsPSO: MTLComputePipelineState?
         var temporalSmoothPSO: MTLComputePipelineState?
         var portraitBilateralHPSO: MTLComputePipelineState?
         var portraitPrepPSO: MTLComputePipelineState?
@@ -79,11 +80,13 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private var hasValidMaskHistory = false
     private var hasValidLineHistory = false
     private var hasValidCozyHistory = false
+    private var hasValidSceneStats = false
     private var lastCozyPalette: UInt32 = 99
     private var lastCozyPixelSize: Float = -1.0
     private var needsIdleWakeReset = false
 
-    // Main working textures
+    // Main working textures & GPU buffers
+    private var sceneStatsBuffer: MTLBuffer!
     private var portraitHorizTex: MTLTexture!
     private var prepCamTex: MTLTexture!
     private var workTexA: MTLTexture!        // 1280x720 rgba16Float (Tensor or PixelOE prep)
@@ -278,6 +281,8 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         outDesc.storageMode = .private
         outputTextures = (0..<3).map { _ in device.makeTexture(descriptor: outDesc)! }
 
+        sceneStatsBuffer = device.makeBuffer(length: 64, options: .storageModePrivate)!
+
         let maskDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .r8Unorm,
             width: 1,
@@ -328,6 +333,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         do {
             let commonSrc   = try String(contentsOf: shaderDir.appendingPathComponent("Common.metal"), encoding: .utf8)
             let parseSrc    = try String(contentsOf: shaderDir.appendingPathComponent("FaceParsePrep.metal"), encoding: .utf8)
+            let statsSrc    = try String(contentsOf: shaderDir.appendingPathComponent("SceneStatsPrep.metal"), encoding: .utf8)
             let temporalSrc = try String(contentsOf: shaderDir.appendingPathComponent("TemporalSmooth.metal"), encoding: .utf8)
             let portraitSrc = try String(contentsOf: shaderDir.appendingPathComponent("PortraitPrep.metal"), encoding: .utf8)
             let depthSrc    = try String(contentsOf: shaderDir.appendingPathComponent("DepthPrep.metal"), encoding: .utf8)
@@ -341,6 +347,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             }
 
             let parseLib    = try device.makeLibrary(source: parseSrc, options: nil)
+            let statsLib    = try device.makeLibrary(source: withCommon("SceneStatsPrep.metal", statsSrc), options: nil)
             let temporalLib = try device.makeLibrary(source: temporalSrc, options: nil)
             let portraitLib = try device.makeLibrary(source: withCommon("PortraitPrep.metal", portraitSrc), options: nil)
             let depthLib    = try device.makeLibrary(source: withCommon("DepthPrep.metal", depthSrc), options: nil)
@@ -352,6 +359,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             var next = Pipelines()
             next.faceParsePrepPSO      = try device.makeComputePipelineState(function: try loadFunction("face_parse_logits", from: parseLib))
             next.faceParseFeatherPSO   = try device.makeComputePipelineState(function: try loadFunction("face_parse_feather_dual", from: parseLib))
+            next.sceneStatsPSO         = try device.makeComputePipelineState(function: try loadFunction("scene_photometry_reduce", from: statsLib))
             next.temporalSmoothPSO     = try device.makeComputePipelineState(function: try loadFunction("temporal_smooth_r", from: temporalLib))
             next.portraitBilateralHPSO = try device.makeComputePipelineState(function: try loadFunction("portrait_bilateral_h", from: portraitLib))
             next.portraitPrepPSO       = try device.makeComputePipelineState(function: try loadFunction("portrait_protagonist_prep", from: portraitLib))
@@ -483,6 +491,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             hasValidMaskHistory = false
             hasValidLineHistory = false
             hasValidCozyHistory = false
+            hasValidSceneStats = false
             lastRenderTime = 0
             smoothFps = 0
             telemetryLock.withLock { $0.isIdlePaused = true; $0.fps = 0 }
@@ -502,6 +511,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             hasValidMaskHistory = false
             hasValidLineHistory = false
             hasValidCozyHistory = false
+            hasValidSceneStats = false
         }
 
         // TRUE 4-WAY PARALLEL FRAME-LOCKED STAGE (0.0 ms spatial drift!):
@@ -624,6 +634,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         uniformCopy.camAspect = camW / camH
         uniformCopy.faceParseFade = faceFade
         uniformCopy.hasTemporalPrev = (isCozyMode && hasValidCozyHistory) ? 1 : 0
+        uniformCopy.resetStats = (resetTracker || !hasValidSceneStats) ? 1 : 0
 
         var faceGeomCopy = faceGeomInit
         var parseUniformCopy = parseResult.parseUniforms
@@ -656,6 +667,21 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encoder.setTexture(faceParseSmoothTexA, index: 2)
                 encoder.setTexture(faceParseSmoothTexB, index: 3)
                 encoder.dispatchThreads(parseGrid, threadsPerThreadgroup: threadgroupSize(for: featherPSO))
+            }
+
+            // Pass 0A-3: Single-TG 256-thread GPU Scene Photometry & Hair/Skin Albedo Reduction (~0.02 ms)
+            if let statsPSO = psos.sceneStatsPSO {
+                encoder.setComputePipelineState(statsPSO)
+                encoder.setTexture(camTex, index: 0)
+                encoder.setTexture(faceParseSmoothTexA, index: 1)
+                encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
+                encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
+                encoder.setBuffer(sceneStatsBuffer, offset: 0, index: 2)
+                encoder.dispatchThreadgroups(
+                    MTLSize(width: 1, height: 1, depth: 1),
+                    threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1)
+                )
+                hasValidSceneStats = true
             }
 
             // Pass 0B: Motion-Adaptive Temporal EMA for Person Mask & Neural LineArt (~0.05 ms)
@@ -720,6 +746,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encoder.setTexture(camTex, index: 0)
                 encoder.setTexture(portraitHorizTex, index: 1)
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
+                encoder.setBuffer(sceneStatsBuffer, offset: 0, index: 1)
                 encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: bilatHPSO))
 
                 encoder.setComputePipelineState(portraitPSO)
@@ -730,6 +757,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encoder.setTexture(prepCamTex, index: 4)
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
                 encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
+                encoder.setBuffer(sceneStatsBuffer, offset: 0, index: 2)
                 encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: portraitPSO))
             }
 
@@ -774,6 +802,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
                 encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                 encoder.setBuffer(palBuf, offset: 0, index: 2)
+                encoder.setBuffer(sceneStatsBuffer, offset: 0, index: 3)
                 encoder.dispatchThreads(coarseGrid, threadsPerThreadgroup: threadgroupSize(for: cellsPSO))
 
                 let prevCozy = cozyCellPair[cozyPingIdx]
@@ -822,6 +851,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encoder.setTexture(hybridInkTex, index: 4)
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
                 encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
+                encoder.setBuffer(sceneStatsBuffer, offset: 0, index: 2)
                 encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: inkHybridPSO))
 
                 if uniformCopy.mode == VibeMode.spiderPrint.rawValue,
@@ -849,6 +879,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                     encoder.setTexture(targetOutputTex, index: 7)
                     encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
                     encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
+                    encoder.setBuffer(sceneStatsBuffer, offset: 0, index: 2)
                     encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: compPSO))
                 } else if let inkLumaPSO = psos.inkKuwaharaLumaPSO,
                           let inkPSO = psos.inkMangaCompositePSO {
@@ -873,6 +904,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                     encoder.setTexture(targetOutputTex, index: 7)
                     encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
                     encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
+                    encoder.setBuffer(sceneStatsBuffer, offset: 0, index: 2)
                     encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: inkPSO))
                 }
             }

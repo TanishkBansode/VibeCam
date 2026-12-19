@@ -30,7 +30,7 @@ struct ShaderParams {
     float camAspect;
     float faceParseFade;
     uint  hasTemporalPrev;
-    uint  pad0;
+    uint  resetStats;
 };
 
 struct FaceGeomUniforms {
@@ -39,6 +39,15 @@ struct FaceGeomUniforms {
     float4 rightEyePupil; // (camU, camV, eyeRadiusU, openness 0..1)
     float4 faceAnchor;    // (noseU, noseV, faceHalfW, faceHalfH)
     float4 headPose;      // (yawRad, rollRad, landmarkWeight 0..1, reserved)
+};
+
+/// Strictly 64 bytes (4 x float4). Computed on GPU once/frame by SceneStatsPrep.metal (0.02 ms),
+/// temporally EMA-smoothed in-place (zero CPU readback, zero exposure flicker).
+struct ScenePhotometry {
+    float4 wbGainAndSceneL; // xyz = Shades-of-Gray AWB RGB gain, w = sceneMeanOkL
+    float4 skinStats;       // x = skinMeanOkL, y = skinMeanA, z = skinMeanB, w = skinConfidence (0..1)
+    float4 hairStats;       // x = hairBaseOkL (dark-weighted diffuse albedo), y = hairA, z = hairB, w = hairConfidence (0..1)
+    float4 lightingMeta;    // x = limeGamma (0.64..1.00; 1.0 in good light), y = noiseFloor (0.005..0.06), z = initialized, w = sceneP85OkL
 };
 
 struct FaceMasks {
@@ -109,7 +118,6 @@ inline FaceMasks sampleFaceParseDual(
 }
 
 /// Analytical 3D ellipsoid head normal in screen space (+x right, +y down, +z toward camera).
-/// Gives directional studio key/shadow planes & rim lights even when DA3 depth is OFF!
 inline float3 computeAnalyticFaceNormal(
     float2                     camUV,
     constant FaceGeomUniforms& fg,
@@ -190,7 +198,6 @@ inline float3 acesFilm(float3 x) {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
 }
 
-/// Rotated cell-centered UV lookup (prevents chopped half-dots along edges!).
 inline float2 halftoneCellCenterUV(float2 px, float dotFreq, float ca, float sa, float2 invRes) {
     float2 rotP = float2(ca * px.x - sa * px.y, sa * px.x + ca * px.y);
     float2 cellCenter = floor(rotP / dotFreq) + 0.5f;
@@ -199,7 +206,6 @@ inline float2 halftoneCellCenterUV(float2 px, float dotFreq, float ca, float sa,
     return clamp(centerPx * invRes, 0.001f, 0.999f);
 }
 
-/// Area-preserving circular halftone dot (r = maxR * sqrt(coverage)), compute-safe AA (no fwidth!).
 inline float halftoneCircle(float2 px, float dotFreq, float ca, float sa, float coverage, float maxR) {
     float2 rotP = float2(ca * px.x - sa * px.y, sa * px.x + ca * px.y);
     float2 local = fract(rotP / dotFreq) - 0.5f;

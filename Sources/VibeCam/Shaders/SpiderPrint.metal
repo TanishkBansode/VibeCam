@@ -84,8 +84,7 @@ kernel void spider_structure_tensor(
 }
 
 /// Pass 1B (Shared by Spider-Print & InkManga):
-/// Full-720p Flow-Guided XDoG (Winnemoller 2012) fused with Ridge-Thinned Neural Informative Drawings!
-/// Produces razor-sharp G-Pen / comic nib ink lines at native 720p (zero blurry 512x288 marker smudges!).
+/// Noise-Adaptive 720p Flow-Guided XDoG + Ridge-Thinned Neural Informative Drawings.
 kernel void hybrid_ink_xdog(
     texture2d<float, access::sample> tensorTex  [[texture(0)]],
     texture2d<float, access::sample> lineArtTex [[texture(1)]],
@@ -94,6 +93,7 @@ kernel void hybrid_ink_xdog(
     texture2d<float, access::write>  inkOutTex  [[texture(4)]],
     constant ShaderParams&           p          [[buffer(0)]],
     constant FaceGeomUniforms&       fg         [[buffer(1)]],
+    constant ScenePhotometry&        stats      [[buffer(2)]],
     uint2                            gid        [[thread_position_in_grid]]
 ) {
     if (gid.x >= p.srcWidth || gid.y >= p.srcHeight) return;
@@ -107,9 +107,10 @@ kernel void hybrid_ink_xdog(
     float2 normal  = float2(-tangent.y, tangent.x);
     FaceMasks fm   = sampleFaceParseDual(parseA, parseB, camUV, fg, p);
 
-    // 1. Native 720p 1D Flow-Orthogonal XDoG (samples perpendicular to edge flow for razor-thin crisp ridges!)
-    //    Tighter sigma on eyes/brows/lips for delicate eyelashes; slightly bolder on silhouettes/hair/clothes.
-    float sig = mix(1.22f, 0.88f, clamp(fm.eyes + fm.brows + fm.lips + fm.glasses, 0.0f, 1.0f));
+    float noiseN = smoothstep(0.012f, 0.045f, stats.lightingMeta.y);
+
+    // 1. Native 720p Flow-Orthogonal XDoG with automatic low-light noise-floor gating
+    float sig = mix(1.22f, 0.88f, clamp(fm.eyes + fm.brows + fm.glasses, 0.0f, 1.0f));
     float sigK = sig * 1.65f;
     float2 nStep = normal * invRes;
 
@@ -131,21 +132,28 @@ kernel void hybrid_ink_xdog(
     gNarrow /= max(wNarrow, 1e-5f);
     gWide   /= max(wWide, 1e-5f);
 
-    // XDoG formulation: D = (1 + tau)*G1 - tau*G2; dark ridges produce negative D!
-    float tau = 14.0f;
+    float tau = 13.5f;
     float diff = gNarrow - gWide;
     float xdogVal = (1.0f + tau) * gNarrow - tau * gWide;
-    // Soft hyperbolic thresholding with edge-coherence boost along strong tangents
     float eps = mix(0.014f, 0.009f, clamp(fm.eyes + fm.brows + fm.glasses, 0.0f, 1.0f));
     float xdogInk = 1.0f - smoothstep(-0.14f, eps, xdogVal + diff * 3.5f);
-    // Gate out flat low-contrast pore speckles on cheek skin while keeping eyes/lashes/nose-crease/lips razor sharp!
-    float gradGate = smoothstep(0.016f, 0.055f, abs(diff));
-    float xdogSkinGate = mix(1.0f, 0.14f, fm.skin * (1.0f - fm.feat));
-    xdogSkinGate = max(xdogSkinGate, clamp(fm.eyes * 1.25f + fm.brows * 0.90f + fm.lips * 0.80f + fm.nose * 0.45f + fm.glasses * 1.15f, 0.0f, 1.25f));
-    float fine720pInk = clamp(xdogInk * gradGate * xdogSkinGate, 0.0f, 1.0f);
 
-    // 2. Neural Informative Drawings + Unsharp Ridge Thinning along edge normal!
-    //    Transforms blurry 512x288 upscaled strokes into razor-sharp nib ink!
+    // Noise-adaptive gradient gate: blocks low-light ISO grain from drawing false lines!
+    float gradLo = mix(0.020f, 0.044f, noiseN);
+    float gradHi = gradLo + 0.040f;
+    float gradGate = smoothstep(gradLo, gradHi, abs(diff));
+
+    // FIXED: Keep cheek skin (0.04) & interior lips (0.16) free of noisy XDoG zigzags/scars,
+    // while keeping eyes (1.20), brows (0.85), glasses (1.15), and nose outline (0.35) crisp!
+    float skinOnly = fm.skin * (1.0f - fm.feat);
+    float xdogGate = mix(1.0f, 0.04f, skinOnly);
+    xdogGate = mix(xdogGate, 0.16f, fm.lips);
+    xdogGate = max(xdogGate, clamp(fm.eyes * 1.20f + fm.brows * 0.85f + fm.nose * 0.35f + fm.glasses * 1.15f, 0.0f, 1.20f));
+    // Suppress XDoG specks inside dark hair glare edges (hair gets clean neural silhouette + strand sheen)
+    xdogGate *= (1.0f - fm.hair * 0.65f);
+    float fine720pInk = clamp(xdogInk * gradGate * xdogGate, 0.0f, 1.0f);
+
+    // 2. Ridge-Thinned Neural Informative Drawings
     float neuralInk = 0.0f;
     if (p.hasLineArt != 0u) {
         float2 camStep = camStepPerOutPixel(p);
@@ -156,22 +164,18 @@ kernel void hybrid_ink_xdog(
         float cP = lineArtTex.sample(linearClamp, clamp(camUV + nCam, 0.001f, 0.999f)).r;
         float cN = lineArtTex.sample(linearClamp, clamp(camUV - nCam, 0.001f, 0.999f)).r;
 
-        // Ridge sharpening: boosts local ridge crest, suppresses wide soft skirt around blurred upscaled stroke!
-        float ridge = c0 + (c0 - 0.5f * (cP + cN)) * 1.35f;
+        // Damp ridge sharpening on cheek skin so faint low-light shadow wisps never become dark scars
+        float sharpGain = mix(1.32f, 0.65f, skinOnly);
+        float ridge = c0 + (c0 - 0.5f * (cP + cN)) * sharpGain;
         float contrastNorm = clamp((p.inkContrast - 0.3f) / 1.1f, 0.0f, 1.0f);
-        float lo = mix(0.28f, 0.12f, contrastNorm);
+        float lo = mix(0.28f, 0.13f, contrastNorm) + skinOnly * mix(0.05f, 0.11f, noiseN);
         float hi = lo + 0.24f;
         neuralInk = smoothstep(lo, hi, ridge);
-
-        // Keep cheek pores clean (neural network rarely marks cheeks, but when lighting is harsh guard skin!)
-        float neuralSkinGuard = mix(1.0f, 0.60f, fm.skin * (1.0f - fm.feat));
-        neuralInk *= neuralSkinGuard;
+        neuralInk *= mix(1.0f, 0.56f, skinOnly);
     }
 
-    // 3. Fuse Semantic Neural Contours + Native 720p Flow-XDoG Fine Details
-    //    - Eyes/Lashes/Glasses/Lips: native 720p XDoG guarantees ultra-crisp micro-inking
-    //    - Hair/Clothes/Room/Jawline: ridge-thinned Neural LineArt provides clean hand-drawn artist semantics
-    float combinedInk = max(neuralInk, fine720pInk * mix(0.68f, 1.0f, clamp(fm.feat + fm.glasses, 0.0f, 1.0f)));
+    float fineWeight = mix(0.58f, 1.0f, clamp(fm.eyes + fm.brows + fm.glasses, 0.0f, 1.0f));
+    float combinedInk = max(neuralInk, fine720pInk * fineWeight);
     inkOutTex.write(float4(combinedInk, neuralInk, fine720pInk, 1.0f), gid);
 }
 
@@ -408,6 +412,7 @@ kernel void spider_composite(
     texture2d<float, access::write>  outTex         [[texture(7)]],
     constant ShaderParams&           p              [[buffer(0)]],
     constant FaceGeomUniforms&       fg             [[buffer(1)]],
+    constant ScenePhotometry&        stats          [[buffer(2)]],
     uint2                            gid            [[thread_position_in_grid]]
 ) {
     if (gid.x >= p.srcWidth || gid.y >= p.srcHeight) return;
@@ -550,13 +555,22 @@ kernel void spider_composite(
     // Sculptural chin cast-shadow on neck (classic comic anatomy separation!)
     fgCol = mix(fgCol, fgCol * 0.55f + shadowTint * 0.35f, fm.neck * 0.45f);
 
-    // Glossy comic hair chunk highlight (flow-aligned specular band across hair!)
+    // Glossy comic hair chunk highlight — anchored to user's true hair albedo so glare never bleaches dark hair!
     if (fm.hair > 0.15f) {
         float hairL = luma(painted);
-        float hairGloss = smoothstep(0.36f, 0.54f, hairL) * smoothstep(0.80f, 0.58f, hairL);
-        float strandWave = 0.5f + 0.5f * sin(dot(px, float2(-t.y, t.x)) * 0.35f);
-        float chunkHi = smoothstep(0.42f, 0.62f, hairGloss * (0.75f + 0.45f * strandWave));
-        fgCol = mix(fgCol, clamp(fgCol + mix(rimColA, rimColB, 0.5f) * 0.45f + 0.25f, 0.0f, 1.0f), chunkHi * fm.hair * 0.58f);
+        float hairBaseOkL = (stats.hairStats.w > 0.20f) ? clamp(stats.hairStats.x, 0.12f, 0.85f) : 0.22f;
+        float hairBaseSrgb = pow(hairBaseOkL, 1.364f);
+        // Darken excess glare inside hair back toward graphic ink tone
+        float isDarkHair = smoothstep(0.38f, 0.22f, hairBaseSrgb);
+        float glarePull = smoothstep(hairBaseSrgb + 0.08f, hairBaseSrgb + 0.34f, hairL) * isDarkHair;
+        fgCol = mix(fgCol, mix(inkCol, shadowTint, 0.45f), glarePull * fm.hair * 0.72f);
+
+        float hiLo = clamp(hairBaseSrgb + 0.06f, 0.14f, 0.55f);
+        float hiHi = clamp(hairBaseSrgb + 0.22f, 0.26f, 0.78f);
+        float hairGloss = smoothstep(hiLo, hiHi, hairL) * smoothstep(hiHi + 0.28f, hiHi + 0.04f, hairL);
+        float strandWave = 0.5f + 0.5f * sin(dot(px, float2(-t.y, t.x)) * 0.38f);
+        float chunkHi = smoothstep(0.45f, 0.65f, hairGloss * (0.72f + 0.48f * strandWave));
+        fgCol = mix(fgCol, clamp(fgCol + mix(rimColA, rimColB, 0.5f) * 0.42f + 0.20f, 0.0f, 1.0f), chunkHi * fm.hair * 0.52f);
     }
 
     // 5. AUTHENTIC SPIDER-VERSE BACKGROUND: 4-Plate Subtractive CMYK Halftone Print + Atmospheric Wash!

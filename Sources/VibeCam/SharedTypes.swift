@@ -99,7 +99,7 @@ struct ShaderParams: Sendable {
     var camAspect: Float = 16.0 / 9.0
     var faceParseFade: Float = 1.0
     var hasTemporalPrev: UInt32 = 0
-    var pad0: UInt32 = 0
+    var resetStats: UInt32 = 1   // 1 = snap ScenePhotometry immediately, 0 = smooth temporal EMA
 }
 
 /// Strictly 80 bytes (5 x SIMD4<Float>, 16-byte aligned). MUST match Common.metal struct FaceGeomUniforms identically.
