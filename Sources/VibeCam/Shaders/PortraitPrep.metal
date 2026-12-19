@@ -26,8 +26,9 @@ kernel void portrait_bilateral_h(
     float2 camStep = camStepPerOutPixel(p);
     float dxSign = (p.mirror != 0u) ? -1.0f : 1.0f;
 
-    float3 wbGain = (stats.lightingMeta.z > 0.5f) ? stats.wbGainAndSceneL.xyz : float3(1.0f);
-    float noiseN = smoothstep(0.010f, 0.042f, stats.lightingMeta.y);
+    bool statsValid = (stats.lightingMeta.z > 0.5f);
+    float3 wbGain = statsValid ? stats.wbGainAndSceneL.xyz : float3(1.0f);
+    float noiseN = statsValid ? smoothstep(0.010f, 0.042f, stats.lightingMeta.y) : 0.0f;
 
     float3 center = applySoftAWB(clamp(camTex.sample(linearClamp, camUV).rgb, 0.0f, 1.0f), wbGain);
     float3 sum = center;
@@ -73,13 +74,14 @@ inline float evalEyeCatchlight(
     return (1.0f - smoothstep(0.11f, 0.23f, d)) * eyePupil.w;
 }
 
-/// Pass 0C-2: Vertical bilateral + Split Chroma Denoising + LIME Recovery + Adaptive Hair/Skin Glare Control (~0.28 ms).
+/// Pass 0C-2: Vertical bilateral + Split Chroma Denoising + LIME Recovery + Inclusive Portrait Grade (~0.28 ms).
 kernel void portrait_protagonist_prep(
     texture2d<float, access::sample> camTex     [[texture(0)]],
     texture2d<float, access::sample> horizTex   [[texture(1)]],
     texture2d<float, access::sample> parseA     [[texture(2)]],
     texture2d<float, access::sample> parseB     [[texture(3)]],
     texture2d<float, access::write>  prepCamTex [[texture(4)]],
+    texture2d<float, access::sample> maskTex    [[texture(5)]],
     constant ShaderParams&           p          [[buffer(0)]],
     constant FaceGeomUniforms&       fg         [[buffer(1)]],
     constant ScenePhotometry&        stats      [[buffer(2)]],
@@ -92,12 +94,16 @@ kernel void portrait_protagonist_prep(
     float2 camUV = zoomedCamUV(uv, p);
     float dxSign = (p.mirror != 0u) ? -1.0f : 1.0f;
 
-    float3 wbGain = (stats.lightingMeta.z > 0.5f) ? stats.wbGainAndSceneL.xyz : float3(1.0f);
-    float limeGamma = (stats.lightingMeta.z > 0.5f) ? clamp(stats.lightingMeta.x, 0.64f, 1.0f) : 1.0f;
-    float noiseN = smoothstep(0.010f, 0.042f, stats.lightingMeta.y);
+    bool statsValid = (stats.lightingMeta.z > 0.5f);
+    float3 wbGain = statsValid ? stats.wbGainAndSceneL.xyz : float3(1.0f);
+    float limeGamma = statsValid ? clamp(stats.lightingMeta.x, 0.64f, 1.0f) : 1.0f;
+    float noiseN = statsValid ? smoothstep(0.010f, 0.042f, stats.lightingMeta.y) : 0.0f;
+    bool hasSkinStats = statsValid && (stats.skinStats.w > 0.25f);
+    bool hasHairStats = statsValid && (stats.hairStats.w > 0.20f);
 
     float3 raw = applySoftAWB(clamp(camTex.sample(linearClamp, camUV).rgb, 0.0f, 1.0f), wbGain);
     FaceMasks fm = sampleFaceParseDual(parseA, parseB, camUV, fg, p);
+    float fgMask = (p.roomSplit != 0u) ? smoothstep(0.18f, 0.55f, maskTex.sample(linearClamp, camUV).r) : 1.0f;
 
     // Complete 2D separable edge-preserving bilateral base
     float3 hCenter = clamp(horizTex.sample(linearClamp, uv).rgb, 0.0f, 1.0f);
@@ -128,9 +134,9 @@ kernel void portrait_protagonist_prep(
     //    Uses bilateral chroma (a, b) globally scaled by measured CMOS noiseFloor, while keeping raw luma sharp!
     float3 rawLab  = linearToOklab(srgbToLinear(raw));
     float3 baseLab = linearToOklab(srgbToLinear(base));
-    float chromaSmooth = mix(0.32f, 0.78f, noiseN) * (1.0f - fm.eyes * 0.85f);
+    float chromaSmooth = mix(0.42f, 0.84f, noiseN) * (1.0f - fm.eyes * 0.88f);
     float3 denoisedLab = float3(
-        mix(rawLab.x, baseLab.x, noiseN * 0.28f * (1.0f - clamp(fm.feat + fm.glasses, 0.0f, 1.0f))),
+        mix(rawLab.x, baseLab.x, noiseN * 0.30f * (1.0f - clamp(fm.feat + fm.glasses, 0.0f, 1.0f))),
         mix(rawLab.y, baseLab.y, chromaSmooth),
         mix(rawLab.z, baseLab.z, chromaSmooth)
     );
@@ -152,103 +158,138 @@ kernel void portrait_protagonist_prep(
     float3 highDetail = cleanRaw - base;
     float3 col = cleanRaw;
     float beauty = clamp(p.portraitBeauty, 0.0f, 1.2f);
-    float skinMask = clamp(fm.skin + fm.nose * 0.92f + fm.neck * 0.65f, 0.0f, 1.0f);
+    float faceSkinMask = clamp(fm.skin + fm.nose * 0.92f + fm.neck * 0.78f, 0.0f, 1.0f);
+    // Extend cohesive skin warmth/glare recovery to hands, wrists & lower neck strictly when roomSplit
+    // provides a real foreground silhouette (otherwise activeMaskTex is a 1x1 white fallback!).
+    float rawUserSkinL = hasSkinStats ? clamp(stats.skinStats.x, 0.18f, 0.85f) : 0.56f;
+    float fgSkinPrior = (p.roomSplit != 0u) ? evalFgSkinPrior(denoisedLab, fgMask, fm, stats, rawUserSkinL) : 0.0f;
+    float skinMask = max(faceSkinMask, fgSkinPrior * 0.85f);
 
-    // 3. Inclusive OKLab Skin Grade + Cool Monitor-Glare Chromaticity Recovery
+    // 3. Inclusive Albedo-Anchored OKLab Skin Grade + Cool Edge-Light & Red-Bounce Recovery
     if (beauty > 0.01f && skinMask > 0.01f) {
-        float3 smoothSkin = clamp(base + highDetail * mix(1.0f, 0.32f, beauty), 0.0f, 1.0f);
+        float detailKeep = mix(mix(1.0f, 0.45f, beauty), mix(1.0f, 0.18f, beauty), faceSkinMask);
+        float3 smoothSkin = clamp(base + highDetail * detailKeep, 0.0f, 1.0f);
         float3 lab = linearToOklab(srgbToLinear(smoothSkin));
 
+        // Align reference skin lightness to post-LIME space (pre-exposure-gamma)
+        float userSkinL = expectedSkinOkL(rawUserSkinL, limeGamma, p.lightLift, false);
+
         // Neutralize greenish laptop-screen casts without shifting natural melanin lightness
-        float greenCast = smoothstep(0.042f, -0.020f, lab.y);
+        float greenCast = 1.0f - smoothstep(-0.020f, 0.042f, lab.y);
         lab.y += greenCast * 0.032f * beauty;
 
-        // Detect cool/desaturated monitor glare on cheeks relative to user's OWN measured skinStats.yz!
-        if (stats.skinStats.w > 0.25f) {
+        // Anchor chromaticity recovery to the speaker's OWN measured skin tone:
+        //  - Pulls cool/desaturated Edge-Light cheeks & hands back to healthy warmth
+        //  - Softly calms harsh red/magenta curtain bounce on cheeks
+        if (hasSkinStats) {
             float2 userSkinAB = stats.skinStats.yz;
             float userChroma = length(userSkinAB);
             if (userChroma > 0.025f) {
-                float coolGlare = smoothstep(0.015f, -0.025f, lab.z - userSkinAB.y * 0.45f)
-                                + smoothstep(0.010f, -0.025f, lab.y - userSkinAB.x * 0.45f);
-                float glarePull = clamp(coolGlare * 0.65f, 0.0f, 0.82f) * (fm.skin + fm.nose * 0.7f);
+                float coolGlare = (1.0f - smoothstep(-0.022f, 0.016f, lab.z - userSkinAB.y * 0.52f))
+                                + (1.0f - smoothstep(-0.022f, 0.012f, lab.y - userSkinAB.x * 0.52f));
+                float glarePull = clamp(coolGlare * 0.72f, 0.0f, 0.88f)
+                                * max(fm.skin + fm.nose * 0.75f + fm.neck * 0.65f, fgSkinPrior * 0.85f);
                 lab.y = mix(lab.y, userSkinAB.x, glarePull);
                 lab.z = mix(lab.z, userSkinAB.y, glarePull);
+
+                // Calm excessive side bounce (e.g., bright red curtain washing one cheek magenta)
+                float redBounce = smoothstep(0.012f, 0.048f, lab.y - userSkinAB.x)
+                                * faceSkinMask * smoothstep(0.26f, 0.40f, lab.x);
+                lab.y = mix(lab.y, userSkinAB.x + 0.008f, redBounce * 0.72f * beauty);
+                lab.z = mix(lab.z, userSkinAB.y, redBounce * 0.42f * beauty);
+
+                // Gentle skin-tone evenness pull so minor blotchiness quantizes cleanly into smooth ramps
+                float evenPull = 0.24f * beauty * faceSkinMask * smoothstep(0.18f, 0.34f, lab.x);
+                lab.y = mix(lab.y, userSkinAB.x, evenPull);
+                lab.z = mix(lab.z, userSkinAB.y, evenPull);
             }
         }
 
-        lab.y = mix(lab.y, clamp(lab.y, 0.024f, 0.108f), 0.34f * beauty);
-        lab.z = mix(lab.z, clamp(lab.z, 0.030f, 0.128f), 0.30f * beauty);
+        lab.y = mix(lab.y, clamp(lab.y, 0.026f, 0.105f), 0.38f * beauty);
+        lab.z = mix(lab.z, clamp(lab.z, 0.032f, 0.125f), 0.34f * beauty);
 
-        // Oily forehead/cheek specular shoulder compression
-        if (lab.x > 0.78f) {
-            float excess = lab.x - 0.78f;
-            lab.x = 0.78f + excess / (1.0f + excess * 2.4f * beauty);
+        // Inclusive albedo-anchored specular shoulder (catches nose/cheek hot spots across Fitzpatrick I-VI!)
+        float skinHiKnee = clamp(userSkinL + 0.090f, 0.44f, 0.83f);
+        if (lab.x > skinHiKnee) {
+            float excess = lab.x - skinHiKnee;
+            lab.x = skinHiKnee + excess / (1.0f + excess * 3.2f * beauty);
         }
-        float shadowLift = smoothstep(0.55f, 0.16f, lab.x) * 0.050f * beauty;
-        lab.x = clamp(lab.x + shadowLift, 0.0f, 0.96f);
+        // Soft under-eye / cheek shadow lift while keeping stubble/lash/hair shadows grounded (> 0.18)
+        float shLo = max(0.18f, userSkinL - 0.20f);
+        float shHi = max(shLo + 0.02f, userSkinL - 0.02f);
+        float shadowLift = (1.0f - smoothstep(shLo, shHi, lab.x))
+                         * smoothstep(0.16f, 0.30f, lab.x)
+                         * 0.048f * beauty * faceSkinMask;
+        lab.x = clamp(lab.x + shadowLift, 0.0f, 0.94f);
 
         float3 gradedSkin = linearToSrgb(oklabToLinear(lab));
         // Subtle chin AO only when neck isn't already crushed dark
         float neckLight = luma(gradedSkin);
-        float chinAO = 1.0f - fm.neck * 0.12f * beauty * smoothstep(0.18f, 0.45f, neckLight);
+        float chinAO = 1.0f - fm.neck * 0.10f * beauty * smoothstep(0.20f, 0.46f, neckLight);
         gradedSkin *= chinAO;
 
         col = mix(col, gradedSkin, skinMask);
     }
 
-    // 4. Adaptive Specular Glare Knee Compression on Hair (Anchored to User's Hair Albedo!)
-    if (fm.hair > 0.05f) {
-        float3 hairCol = clamp(cleanRaw + highDetail * 0.22f, 0.0f, 1.0f);
+    // 4. Adaptive Specular Glare Knee Compression on Hair (ONLY when hairStats is confident — never crushes silver/blonde!)
+    if (fm.hair > 0.05f && hasHairStats) {
+        float3 hairCol = clamp(base + highDetail * 0.85f, 0.0f, 1.0f);
         float3 hLab = linearToOklab(srgbToLinear(hairCol));
 
-        float hairBaseOkL = (stats.hairStats.w > 0.20f) ? clamp(stats.hairStats.x, 0.12f, 0.85f) : 0.22f;
-        float glareKnee = min(0.84f, hairBaseOkL + 0.11f);
+        float hairBaseOkL = expectedSkinOkL(clamp(stats.hairStats.x, 0.12f, 0.92f), limeGamma, p.lightLift, false);
+        float glareKnee = min(0.88f, hairBaseOkL + 0.14f);
         if (hLab.x > glareKnee) {
             float excess = hLab.x - glareKnee;
-            hLab.x = glareKnee + excess / (1.0f + excess * 6.5f);
-            float glareFactor = clamp(excess * 3.0f, 0.0f, 0.85f);
-            float2 baseHairAB = (stats.hairStats.w > 0.20f) ? stats.hairStats.yz : float2(0.0f);
+            hLab.x = glareKnee + excess / (1.0f + excess * 7.2f);
+            float glareFactor = clamp(excess * 3.6f, 0.0f, 0.92f);
+            float2 baseHairAB = stats.hairStats.yz;
             hLab.y = mix(hLab.y, baseHairAB.x, glareFactor);
             hLab.z = mix(hLab.z, baseHairAB.y, glareFactor);
         }
         hairCol = linearToSrgb(oklabToLinear(hLab));
-        col = mix(col, hairCol, clamp(fm.hair * 0.90f, 0.0f, 1.0f));
+        col = mix(col, hairCol, clamp(fm.hair * 0.92f, 0.0f, 1.0f));
     }
 
-    // 5. Protagonist Eyes: crisp sclera whitening + iris/lash contrast + blink-gated optical catchlight
+    // 5. Protagonist Eyes: chroma-safe neutral-white sclera (preserves light blue/green irises & glasses!) + catchlight
     if (fm.eyes > 0.02f) {
+        float notGlasses = 1.0f - smoothstep(0.15f, 0.55f, fm.glasses);
         float3 eyeCol = clamp(cleanRaw + highDetail * 0.48f, 0.0f, 1.0f);
-        float eL = luma(eyeCol);
-        float scleraMask = smoothstep(0.36f, 0.62f, eL);
-        float3 cleanSclera = mix(eyeCol, float3(min(1.0f, eL * 1.12f)), 0.42f * scleraMask);
-        float irisDarken = smoothstep(0.34f, 0.12f, eL);
-        eyeCol = mix(cleanSclera, eyeCol * 0.78f, irisDarken * 0.55f);
+        float3 eyeLab = linearToOklab(srgbToLinear(eyeCol));
+        float scleraChromaKeep = 1.0f - smoothstep(0.042f, 0.095f, length(eyeLab.yz));
+        float scleraMask = smoothstep(0.46f, 0.68f, eyeLab.x) * scleraChromaKeep * notGlasses;
+        // Gently neutralize blue/cyan sclera shadows so whites read warm ivory, never bruised cyan
+        eyeLab.y = mix(eyeLab.y, 0.0f, scleraMask * 0.72f);
+        eyeLab.z = mix(eyeLab.z, 0.008f, scleraMask * 0.72f);
+        eyeLab.x = mix(eyeLab.x, min(0.96f, eyeLab.x * 1.08f + 0.04f), scleraMask * 0.55f);
+        float irisDarken = 1.0f - smoothstep(0.16f, 0.40f, eyeLab.x);
+        eyeLab.x = mix(eyeLab.x, eyeLab.x * 0.80f, irisDarken * 0.55f);
+        eyeCol = linearToSrgb(oklabToLinear(eyeLab));
 
         float cL = evalEyeCatchlight(camUV, fg.leftEyePupil, dxSign, p.camAspect);
         float cR = evalEyeCatchlight(camUV, fg.rightEyePupil, dxSign, p.camAspect);
-        float glint = clamp(max(cL, cR), 0.0f, 1.0f) * fg.headPose.z;
-        eyeCol = mix(eyeCol, float3(1.0f, 0.99f, 0.96f), glint * 0.88f);
+        float glint = clamp(max(cL, cR), 0.0f, 1.0f) * fg.headPose.z * notGlasses;
+        eyeCol = mix(eyeCol, float3(1.0f, 0.99f, 0.96f), glint * 0.90f);
 
-        col = mix(col, eyeCol, clamp(fm.eyes * 0.92f, 0.0f, 1.0f));
+        col = mix(col, eyeCol, clamp(fm.eyes * 0.92f, 0.0f, 1.0f) * notGlasses);
     }
 
     // 6. Eyebrows
     if (fm.brows > 0.02f) {
-        float3 browCol = clamp((cleanRaw + highDetail * 0.32f) * 0.88f, 0.0f, 1.0f);
+        float3 browCol = clamp((cleanRaw + highDetail * 0.30f) * 0.88f, 0.0f, 1.0f);
         col = mix(col, browCol, fm.brows * 0.68f);
     }
 
-    // 7. Lips ONLY (teeth excluded!)
+    // 7. Natural Lips (gentle warm tint without overshooting into neon-pink dots; teeth excluded!)
     if (fm.lips > 0.02f) {
-        float3 lipLab = linearToOklab(srgbToLinear(clamp(cleanRaw + highDetail * 0.14f, 0.0f, 1.0f)));
-        lipLab.y = clamp(lipLab.y * 1.14f + 0.014f, 0.0f, 0.22f);
-        lipLab.x = clamp(lipLab.x * 0.96f, 0.08f, 0.85f);
+        float3 lipLab = linearToOklab(srgbToLinear(clamp(cleanRaw + highDetail * 0.12f, 0.0f, 1.0f)));
+        lipLab.y = clamp(lipLab.y * 1.05f + 0.005f, 0.020f, 0.115f);
+        lipLab.x = clamp(mix(lipLab.x, 0.50f, 0.14f), 0.16f, 0.78f);
         float3 lipCol = linearToSrgb(oklabToLinear(lipLab));
-        col = mix(col, lipCol, fm.lips * 0.72f * beauty);
+        col = mix(col, lipCol, fm.lips * 0.62f * beauty);
     }
 
     // Exposure / user lightLift gamma
-    float gamma = clamp(0.89f - p.lightLift * 0.50f, 0.52f, 1.35f);
+    float gamma = clamp(0.90f - p.lightLift * 0.50f, 0.52f, 1.35f);
     col = pow(max(col, float3(1e-5f)), float3(gamma));
 
     prepCamTex.write(float4(col, 1.0f), gid);

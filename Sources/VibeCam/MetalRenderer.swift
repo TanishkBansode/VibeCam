@@ -521,7 +521,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
 
         if depthResult.valid && !depthLoggedBench {
             depthLoggedBench = true
-            print(String(format: "[DepthEngine] First live DA3-Small 504x504 inference: %.1f ms (disp bounds: %.2f..%.2f)", depthResult.inferenceMs, depthResult.dispMin, depthResult.dispMax))
+            print(String(format: "[DepthEngine] First live DA3-Small 504x280 inference: %.1f ms (disp bounds: %.2f..%.2f)", depthResult.inferenceMs, depthResult.dispMin, depthResult.dispMax))
         }
 
         guard let commandBuffer = commandQueue.makeCommandBuffer(),
@@ -579,11 +579,11 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         var activeMaskTex: MTLTexture = rawMaskTex
 
         if let encoder = commandBuffer.makeComputeCommandEncoder() {
-            // Pass 0A: Dual 8-Ch FaceParsing Decode + Differential Feathering (512x512, ~0.16 ms)
+            // Pass 0A: Dual 8-Ch FaceParsing Decode (bilinear 64->512 logit upsample + softmax) + Differential Feathering
             if parseResult.valid,
                let parsePSO = psos.faceParsePrepPSO,
                let featherPSO = psos.faceParseFeatherPSO {
-                let parseGrid = MTLSize(width: Int(parseUniformCopy.width), height: Int(parseUniformCopy.height), depth: 1)
+                let parseGrid = MTLSize(width: faceParseRawTexA.width, height: faceParseRawTexA.height, depth: 1)
                 encoder.setComputePipelineState(parsePSO)
                 encoder.setBuffer(faceParsingEngine.logitsBuffer, offset: 0, index: 0)
                 encoder.setBytes(&parseUniformCopy, length: MemoryLayout<ParseUniforms>.stride, index: 1)
@@ -659,18 +659,20 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encoder.setTexture(faceParseSmoothTexA, index: 2)
                 encoder.setTexture(faceParseSmoothTexB, index: 3)
                 encoder.setTexture(prepCamTex, index: 4)
+                encoder.setTexture(activeMaskTex, index: 5)
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
                 encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                 encoder.setBuffer(sceneStatsBuffer, offset: 0, index: 2)
                 encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: portraitPSO))
             }
 
-            // Pass 0D: Conditional 640x360 Depth -> Normals (SKIPPED completely when depth OFF!)
+            // Pass 0D: Conditional 640x360 Confidence-Weighted Depth -> Normals (SKIPPED completely when depth OFF!)
             if depthResult.valid, let depthPSO = psos.depthPrepPSO {
                 let dGrid = MTLSize(width: depthNormalTex.width, height: depthNormalTex.height, depth: 1)
                 encoder.setComputePipelineState(depthPSO)
                 encoder.setTexture(depthEngine.depthRawTex, index: 0)
-                encoder.setTexture(depthNormalTex, index: 1)
+                encoder.setTexture(depthEngine.depthConfTex, index: 1)
+                encoder.setTexture(depthNormalTex, index: 2)
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
                 encoder.dispatchThreads(dGrid, threadsPerThreadgroup: threadgroupSize(for: depthPSO))
             }

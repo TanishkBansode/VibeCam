@@ -74,8 +74,8 @@ final class AppState: ObservableObject {
         self.roomSplit    = (d.object(forKey: Keys.roomSplit) as? NSNumber)?.boolValue ?? true
         self.depthEnabled = (d.object(forKey: Keys.depthEnabled) as? NSNumber)?.boolValue ?? false
         self.mirror       = (d.object(forKey: Keys.mirror) as? NSNumber)?.boolValue ?? true
-        let savedPixel    = (d.object(forKey: Keys.pixelSize) as? NSNumber)?.floatValue ?? 5.0
-        self.pixelSize    = savedPixel >= 3.0 ? savedPixel : 5.0
+        let savedPixel    = (d.object(forKey: Keys.pixelSize) as? NSNumber)?.floatValue ?? 4.0
+        self.pixelSize    = (savedPixel.isFinite && savedPixel >= 3.0 && savedPixel <= 10.0) ? savedPixel : 4.0
         let savedZoom     = (d.object(forKey: Keys.zoom) as? NSNumber)?.floatValue ?? 1.0
         self.zoom         = savedZoom >= 1.0 ? savedZoom : 1.0
         self.lightLift    = (d.object(forKey: Keys.lightLift) as? NSNumber)?.floatValue ?? 0.0

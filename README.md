@@ -2,7 +2,7 @@
 
 **The camera you never have to get ready for.**
 
-VibeCam is a native **Swift + Metal + Core ML** macOS camera engine for Apple Silicon that turns you *and your real room* into cohesive, flattering, pseudo-anonymous art worlds in real time—with zero VTuber clichés, zero AR face-mesh glitches, and zero cloud GPU bills.
+VibeCam is a native **Swift + Metal + Core ML** macOS camera engine for Apple Silicon that turns you *and your real room* into cohesive, flattering, stylized art worlds in real time—enhancing how you look while preserving recognizable identity, with zero cloud GPU bills.
 
 Built to run cool on a **fanless 16 GB MacBook Air** alongside OBS, VS Code, and browser tabs, streaming zero-copy GPU frames straight into OBS via **Syphon** even when the preview window is closed to the menu bar.
 
@@ -14,16 +14,16 @@ This `main` branch focuses exclusively on perfecting **CozyPixel** — an indie-
 
 *(The previous 3-style version including **Spider-Print** and **InkManga** is preserved on the `all-styles` branch.)*
 
+<!-- Add a real capture at assets/cozypixel.png and uncomment:
 ![CozyPixel](assets/cozypixel.png)
-
-*(Drop your screenshot into `assets/cozypixel.png`.)*
+-->
 
 ---
 
-## Why VibeCam (Instead of VTubers, Masks, or Beauty Filters)
+## Why VibeCam
 
-* **Zero face-mesh clipping:** Cover your mouth, drink coffee, lean back, or look sideways—everything is rendered globally across face, hands, clothes, and room.
-* **Keeps your real face & room identity:** Elevates your actual space and expressions into cohesive art direction instead of erasing your room or pasting an uncanny beauty filter on your face.
+* **Flattering by design:** Built to make you look polished and slightly better than real life while keeping your recognizable identity and personality—open to any technique (image-space grading, portrait enhancement, face-aware stylization, and future mesh/hybrid approaches) that serves that goal.
+* **Natural occlusion handling:** Cover your mouth, drink coffee, lean back, or look sideways—frame-locked global + semantic processing keeps face, hands, clothes, and room cohesive.
 * **Frame-locked `0.0 ms` mask drift:** Vision and 19-class face parsing execute in parallel synchronously on the exact rendered camera buffer—no trailing outline halos when you move.
 * **Headless Menu Bar mode:** Close the Preview window (`Cmd+W` / red `X`) to pause preview rendering completely while Syphon keeps feeding OBS silently in the background.
 
@@ -36,10 +36,10 @@ This `main` branch focuses exclusively on perfecting **CozyPixel** — an indie-
                                  │
               ┌──────────────────┴──────────────────┐  Clock-gated (12fps "On Twos" or 30fps)
               ▼ (Parallel Frame-Locked Stage — 0.0 ms spatial drift)
-   • VNDetectFaceRectangles (~0.8 ms) ──► 1:1 Square CoreImage Portrait Crop (512×512)
-   • 19-Class BiSeNet FaceParsing (MIT Core ML, .cpuAndGPU) ──► GPU Softmax (0.1 ms)
+   • VNDetectFaceLandmarksRequest (76-pt, Rev 3) ──► 1:1 Square CoreImage Portrait Crop (512×512)
+   • 19-Class BiSeNet FaceParsing (MIT MLProgram FP16, ANE) ──► 64×64 Logits → GPU Bilinear + Softmax
    • VNGeneratePersonSegmentation (.balanced ANE) ──► Full-body silhouette mask
-   • Optional: Depth Anything 3 Small (Apache-2.0 Core ML, [D] toggle) ──► 3D Normals
+   • Optional: Depth Anything 3 Small (Apache-2.0 504×280 MLProgram, .cpuAndGPU) ──► Confidence-Weighted 3D Normals
                                  │
                                  ▼ (Metal GPU Compute)
    Pass 0: SceneStatsPrep.metal + PortraitPrep.metal ──► AWB / LIME / Frequency Separation
@@ -51,9 +51,10 @@ This `main` branch focuses exclusively on perfecting **CozyPixel** — an indie-
           (OBS Syphon Client)       (Paused when closed)
 ```
 
-### Verified Apple Silicon Performance (16 GB MacBook Air M5, macOS 27)
-* **19-Class BiSeNet FaceParsing (`512×512` Core ML, `.cpuAndGPU`):** `~32 ms` (runs in parallel with Vision)
-* **All Metal Compute Kernels:** `1024` max threads/threadgroup, zero register spilling, `< 3 ms` GPU total
+### Verified Apple Silicon Performance (16 GB MacBook Air M5, macOS 27.2)
+* **19-Class BiSeNet FaceParsing (`FaceParsing_logits64`, `512×512 → [1,19,64,64]` FP16, `.cpuAndNeuralEngine`):** `1.82 ms` median (`1.92 ms` p95) — `8.9×` faster than the legacy `512×512` Espresso `argmax_out` model (`16.27 ms` GPU fallback)
+* **Optional Depth Anything 3 Small (`504×280` native 16:9 `MLProgram` FP16, `.cpuAndGPU`):** `9.90 ms` median (`10.45 ms` p95, `175 ms` load) — `4.4×` faster than the legacy `504×504` `.all` config (`43.53 ms`, `7.15 s` load)
+* **All Metal Compute Kernels:** `1024` max threads/threadgroup, `simd=32`, exact IEC 61966-2-1 sRGB → OKLab (`1.89 ms` median total GPU across all 10 passes at `1280×720`, default `pixelSize = 4`)
 
 ---
 
@@ -71,11 +72,11 @@ cd VibeCam
 ```
 On first run, `run.sh` automatically fetches:
 1. Universal `arm64` `Syphon.framework` (BSD-2)
-2. MIT 19-class `FaceParsing.mlpackage` (47 MB)
+2. MIT 19-class `FaceParsing_logits64.mlpackage` (25 MB Core ML `MLProgram`, exported from `79999_iter.pth`)
 
 All downloads and compiled `.mlmodelc` artifacts are cached locally under `Frameworks/` and `Models/`—subsequent launches start in under a second.
 
-*(Optional 3D normal relighting: run `./scripts/fetch_da3.sh` once to cache Apache-2.0 `DepthAnythingV3_small_504.mlpackage` and toggle it anytime with **`D`**.)*
+*(Optional 3D normal relighting: run `./scripts/fetch_da3.sh` once to cache Apache-2.0 native 16:9 `DepthAnythingV3_small_504x280.mlpackage` and toggle it anytime with **`D`**.)*
 
 ---
 

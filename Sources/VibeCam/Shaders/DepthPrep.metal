@@ -9,9 +9,12 @@ inline float sampleProximitySafe(texture2d<float, access::sample> rawDepthTex, f
 }
 
 /// Dispatched ONLY when depthResult.valid == true, at 640x360 (4x less VRAM & compute than 720p).
+/// Uses DA3-Small's per-pixel aleatoric confidence (`exp(x) + 1`) to smoothly calm shimmering normals
+/// on low-confidence textureless walls, glossy reflections, and ambiguous edges without hard seams.
 kernel void depth_to_normals(
     texture2d<float, access::sample> rawDepthTex    [[texture(0)]],
-    texture2d<float, access::write>  depthNormalTex [[texture(1)]],
+    texture2d<float, access::sample> rawConfTex     [[texture(1)]],
+    texture2d<float, access::write>  depthNormalTex [[texture(2)]],
     constant ShaderParams&           p              [[buffer(0)]],
     uint2                            gid            [[thread_position_in_grid]]
 ) {
@@ -40,9 +43,15 @@ kernel void depth_to_normals(
 
     float prox = (dMC * 4.0f + dML + dMR + dTC + dBC) * 0.125f;
 
+    // Measured DA3-Small 504x280 confidence distribution: p05~1.05, p50~1.59, foreground~2.65
+    float conf = rawConfTex.sample(linearClamp, camUV).r;
+    float confW = (isfinite(conf) && conf > 0.0f) ? smoothstep(1.08f, 1.65f, conf) : 1.0f;
+
     // Compensate gradient scale for zoom so 3D facial relief doesn't flatten at 1.8x zoom!
     float normalGain = 7.5f * max(1.0f, p.zoom);
-    float3 N = normalize(float3(-ddx * normalGain, -ddy * normalGain, 1.0f));
+    float3 rawN = normalize(float3(-ddx * normalGain, -ddy * normalGain, 1.0f));
+    float3 N = normalize(mix(float3(0.0f, 0.0f, 1.0f), rawN, confW));
+    float proxOut = mix(0.5f, prox, mix(0.35f, 1.0f, confW));
 
-    depthNormalTex.write(float4(N, prox), gid);
+    depthNormalTex.write(float4(N, proxOut), gid);
 }

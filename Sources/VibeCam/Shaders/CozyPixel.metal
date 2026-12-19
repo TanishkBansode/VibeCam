@@ -141,7 +141,7 @@ kernel void pixeloe_preprocess(
     float contrast   = maxL - minL;
 
     float wDark   = smoothstep(0.07f, 0.28f, darkDist) * clamp((darkDist - brightDist * 0.65f) / (contrast + 1e-4f) + 0.5f, 0.0f, 1.0f);
-    float wBright = smoothstep(0.11f, 0.34f, brightDist) * smoothstep(0.50f, 0.24f, medL);
+    float wBright = smoothstep(0.11f, 0.34f, brightDist) * (1.0f - smoothstep(0.24f, 0.50f, medL));
 
     // Protect cheek skin; strengthen dark silhouette erosion on hair/eyes/brows/glasses!
     float skinCalm = 1.0f - fm.skin * 0.80f - fm.nose * 0.45f;
@@ -204,86 +204,132 @@ kernel void cozy_pixel_cells(
     float3 col = (cC * 2.0f + c00 + c10 + c01 + c11) / 6.0f;
     FaceMasks fm = sampleFaceParseDual(parseA, parseB, camUV, fg, p);
 
-    // Skew-aware PixelOE representative (NEVER pulls bright wall glare into hair!)
+    bool statsValid = (stats.lightingMeta.z > 0.5f);
+    float limeGamma = statsValid ? clamp(stats.lightingMeta.x, 0.64f, 1.0f) : 1.0f;
+    bool hasHairStats = statsValid && (stats.hairStats.w > 0.20f);
+    float hairBaseOkL = hasHairStats ? clamp(stats.hairStats.x, 0.12f, 0.92f) : 0.22f;
+
+    float mask = maskTex.sample(linearClamp, camUV).r;
+    // Detect thin semi-transparent silhouette edges (e.g. fingernails over bright wall) so cMax never bleeds wall glare into tips
+    float notThinEdge = 1.0f - smoothstep(0.08f, 0.32f, mask) * (1.0f - smoothstep(0.58f, 0.92f, mask));
+
+    // Skew-aware PixelOE representative (protects nose/neck/skin & blonde/silver hair from dark edge crush!)
     float spread = lMax - lMin;
     if (spread > 0.14f) {
         float lowSkew = (lMean - lMin) / (spread + 1e-4f);
         float hiSkew  = (lMax - lMean) / (spread + 1e-4f);
-        float skewGuard = 1.0f - fm.skin * 0.78f;
-        if (lowSkew > 0.56f || (fm.hair > 0.35f && spread > 0.20f)) {
+        float skewGuard = 1.0f - clamp(fm.skin + fm.nose * 0.80f + fm.neck * 0.70f, 0.0f, 1.0f) * 0.78f;
+        bool isDarkHairEdge = (fm.hair > 0.35f && spread > 0.20f && hasHairStats && hairBaseOkL < 0.45f);
+        if (lowSkew > 0.56f || isDarkHairEdge) {
             col = mix(col, cMin, smoothstep(0.14f, 0.34f, spread) * 0.65f * skewGuard);
         } else if (hiSkew > 0.64f && fm.hair < 0.25f) {
-            col = mix(col, cMax, smoothstep(0.18f, 0.40f, spread) * 0.46f * skewGuard);
+            col = mix(col, cMax, smoothstep(0.18f, 0.40f, spread) * 0.46f * skewGuard * notThinEdge);
         }
     }
 
-    // Crisp 1px pixel-art protagonist eyes + catchlight
-    if (fm.eyes > 0.25f) {
-        if (lMax > 0.85f && spread > 0.25f) {
-            col = float3(1.0f, 0.98f, 0.94f);
-        } else if (spread > 0.08f) {
-            col = mix(col, cMin, fm.eyes * 0.68f);
+    // Crisp 1px pixel-art protagonist eyes + catchlight (skipping glasses glare so lenses don't blow out!)
+    if (fm.eyes > 0.25f && fm.glasses < 0.20f) {
+        if (lMax > 0.84f && spread > 0.22f) {
+            col = float3(1.0f, 0.985f, 0.95f);
+        } else if (lC < 0.32f) {
+            col = mix(col, cMin, fm.eyes * 0.48f);
         }
     }
     if (fm.brows > 0.35f) {
-        col = mix(col, cMin * 0.86f, fm.brows * 0.55f);
+        col = mix(col, cMin * 0.88f, fm.brows * 0.52f);
     }
 
-    float mask = maskTex.sample(linearClamp, camUV).r;
-    float fgFactor = (p.roomSplit != 0u) ? smoothstep(0.24f, 0.74f, mask) : 1.0f;
+    float baseFgFactor = (p.roomSplit != 0u) ? smoothstep(0.22f, 0.62f, mask) : 1.0f;
+    // Gently average flat background cells to prevent CMOS noise from triggering false palette seams
+    if (baseFgFactor < 0.25f && spread < 0.09f) {
+        col = (cC + c00 + c10 + c01 + c11) * 0.20f;
+    }
 
     // Screen-space 3D normal (both analytic head normal and depth_to_normals are in screen space!)
     float3 N = computeAnalyticFaceNormal(camUV, fg, p);
     float prox = 0.5f;
     if (p.hasDepth != 0u) {
         float4 dn = depthNormalTex.sample(linearClamp, uv);
-        N = normalize(mix(dn.xyz, N, fm.allSkin * 0.40f));
+        N = normalize(mix(dn.xyz, N, fm.allSkin * 0.45f));
         prox = dn.w;
     }
 
     float3 keyDir = normalize(float3(-0.55f, -0.45f, 0.70f));
     float ndotl = dot(N, keyDir);
 
-    float faceSculpt = (ndotl - 0.54f) * 0.16f * (fm.skin + fm.nose * 0.8f) * fg.headPose.z;
+    float faceSculpt = (ndotl - 0.54f) * 0.14f * (fm.skin + fm.nose * 0.8f) * fg.headPose.z;
+    // Calm flat walls: apply DA3 relief sculpting strictly to confident foreground / near subjects!
     if (p.hasDepth != 0u && p.depthStrength > 0.01f) {
-        faceSculpt += (ndotl - 0.52f) * 0.20f * p.depthStrength * fgFactor * (1.0f - fm.skin * 0.6f);
+        float fgReliefMask = baseFgFactor * smoothstep(0.32f, 0.65f, prox) * (1.0f - fm.skin * 0.65f);
+        faceSculpt += (ndotl - 0.52f) * 0.18f * p.depthStrength * fgReliefMask;
     }
     col = clamp(col * (1.0f + faceSculpt), 0.0f, 1.0f);
 
+    // Evaluate foreground skin prior BEFORE roomTint using post-LIME + post-gamma aligned refL,
+    // strictly when roomSplit provides a real foreground mask (when OFF, maskTex is 1x1 white!).
+    float rawUserSkinL = (statsValid && stats.skinStats.w > 0.25f) ? clamp(stats.skinStats.x, 0.18f, 0.85f) : 0.56f;
+    float postGradeRefL = expectedSkinOkL(rawUserSkinL, limeGamma, p.lightLift, true);
+    float3 preRoomLab = linearToOklab(srgbToLinear(col));
+    float preMaskFg = (p.roomSplit != 0u) ? smoothstep(0.16f, 0.50f, mask) : 0.0f;
+    float fgSkinLike = (p.roomSplit != 0u) ? evalFgSkinPrior(preRoomLab, preMaskFg, fm, stats, postGradeRefL) : 0.0f;
+    float fgFactor = (p.roomSplit != 0u) ? max(baseFgFactor, fgSkinLike * 0.92f) : 1.0f;
+
     uint palIdx = min(p.paletteIndex, 3u);
     if (p.roomSplit != 0u) {
+        // Tuned tints keep cream/neutral walls cleanly inside each palette's cohesive background ramp
+        // (avoids Golden Hour indigo/gray and Stardew sage/neutral tie-breaker blotches).
         float3 roomTint = (palIdx == 0u) ? float3(0.62f, 0.74f, 1.32f)
-                        : (palIdx == 1u) ? float3(0.76f, 0.74f, 1.18f)
-                        : (palIdx == 2u) ? float3(0.74f, 1.08f, 0.88f)
+                        : (palIdx == 1u) ? float3(0.68f, 0.72f, 1.28f)
+                        : (palIdx == 2u) ? float3(0.66f, 1.12f, 0.86f)
                         :                  float3(0.84f, 0.78f, 0.96f);
         float layerDim = p.bgDim;
         if (p.hasDepth != 0u) {
-            float depthLayer = smoothstep(0.16f, 0.82f, prox);
-            layerDim = mix(p.bgDim * 0.82f, 1.0f, mix(fgFactor, depthLayer, 0.45f * clamp(p.depthStrength, 0.0f, 1.0f)));
+            float depthLayer = smoothstep(0.24f, 0.84f, prox);
+            // Keep flat background room calm (no concentric banding rings from subtle wall depth gradients)
+            float depthMix = 0.28f * fgFactor * clamp(p.depthStrength, 0.0f, 1.0f);
+            layerDim = mix(p.bgDim * 0.90f, 1.0f, mix(fgFactor, depthLayer, depthMix));
         }
         col = mix(col * layerDim * roomTint, col, fgFactor);
     }
 
     float3 lab = linearToOklab(srgbToLinear(col));
-    // Gentle warm/cool hue shift ONLY outside smooth face skin (stops shadows from pushing cheeks into blue!)
-    float shadowAmt = smoothstep(0.56f, 0.18f, lab.x);
-    float hiAmt     = smoothstep(0.62f, 0.92f, lab.x);
-    lab.z += (hiAmt * 0.014f - shadowAmt * 0.014f * (1.0f - fm.allSkin * 0.85f)) * (1.0f - fm.eyes);
-    lab.y += (hiAmt * 0.008f) * fm.allSkin;
+    float allSkinProtect = max(clamp(fm.skin + fm.nose * 0.90f + fm.neck * 0.80f, 0.0f, 1.0f), fgSkinLike);
+
+    // Gentle warm/cool hue shift ONLY outside skin, eyes, neutral pastel shirts & pale Room-Split-OFF walls
+    float pixC = length(lab.yz);
+    float pastelCloth = fgFactor * (1.0f - allSkinProtect) * (1.0f - fm.hair) * (1.0f - smoothstep(0.055f, 0.115f, pixC));
+    float bgNeutralCalm = (1.0f - fgFactor) * (1.0f - smoothstep(0.030f, 0.080f, pixC));
+    float shadowAmt = 1.0f - smoothstep(0.18f, 0.56f, lab.x);
+    float hiAmt     = smoothstep(0.62f, 0.92f, lab.x) * (1.0f - bgNeutralCalm * 0.65f);
+    float shiftGate = (1.0f - fm.eyes) * (1.0f - allSkinProtect * 0.88f) * (1.0f - pastelCloth * 0.82f);
+    lab.z += (hiAmt * 0.012f - shadowAmt * 0.014f) * shiftGate;
+    lab.y += (hiAmt * 0.006f) * allSkinProtect;
 
     float bayer = BAYER4[(cellGid.y & 3u) * 4u + (cellGid.x & 3u)] - 0.5f;
-    float localDither = p.ditherStrength * clamp(1.0f - fm.allSkin * 0.86f - fm.feat * 0.95f - fm.hair * 0.75f, 0.0f, 1.0f);
-    lab.x = clamp(lab.x + bayer * 0.085f * localDither, 0.0f, 1.0f);
+    float noiseN = statsValid ? smoothstep(0.012f, 0.045f, stats.lightingMeta.y) : 0.0f;
+    float flatWallCalm = mix(0.76f, 1.0f, smoothstep(0.03f, 0.14f, spread));
+    float localDither = p.ditherStrength
+                      * mix(1.0f, 0.65f, noiseN)
+                      * mix(flatWallCalm, 0.40f, pastelCloth)
+                      * clamp(1.0f - allSkinProtect * 0.92f - fm.feat * 0.96f - fm.hair * 0.80f, 0.0f, 1.0f);
+    lab.x = clamp(lab.x + bayer * 0.072f * localDither, 0.0f, 1.0f);
 
     // Chroma-Preservation + Semantic-Safe 32-Color OKLab Matching:
-    //  1. Prevents low-chroma neutral shirts/walls from snapping to neon green/orange!
-    //  2. Prevents monitor-glared cheeks from snapping to steel blue!
-    //  3. Keeps real colorful shirts and all Fitzpatrick I-VI skin tones 100% vibrant!
+    //  1. Prevents pale pastel shirts/walls from snapping to neon orange/pink/blue speckles!
+    //  2. Prevents monitor-glared cheeks, hands, wrists & chest from snapping to slate gray/mauve/blue!
+    //  3. Prevents eye sclera (low-chroma only, preserving blue/green irises!) from picking steel-blue!
+    //  4. Prevents dark hair Edge-Light reflections from snapping to teal/green!
     uint palBase = palIdx * 32u;
-    float pixC = length(lab.yz);
-    float neutralGuard = clamp((0.068f - pixC) / 0.048f, 0.0f, 1.0f);
-    float skinHueGuard = clamp(fm.skin + fm.nose * 0.85f, 0.0f, 1.0f);
-    float wL = mix(1.65f, 1.85f, fm.allSkin);
+    float neutralGuard = clamp((0.088f - pixC) / 0.056f, 0.0f, 1.0f);
+    float skinHueGuard = allSkinProtect;
+    float eyeGuard = clamp(fm.eyes, 0.0f, 1.0f);
+    float scleraLike = (1.0f - smoothstep(0.045f, 0.105f, pixC)) * (1.0f - clamp(fm.glasses, 0.0f, 1.0f));
+    float lipKeep = clamp(fm.lips, 0.0f, 1.0f);
+    float darkHairGuard = hasHairStats
+                        ? clamp(fm.hair, 0.0f, 1.0f) * (1.0f - smoothstep(0.26f, 0.45f, hairBaseOkL)) * smoothstep(-0.04f, -0.005f, lab.y)
+                        : 0.0f;
+    float pinkNeutralCloth = pastelCloth * smoothstep(-0.010f, 0.025f, lab.y) * smoothstep(-0.025f, 0.005f, lab.z);
+    float wL = mix(1.65f, 1.85f, allSkinProtect);
     float wC = 1.25f;
 
     float bestDist = 1e9f;
@@ -294,15 +340,39 @@ kernel void cozy_pixel_cells(
         float3 diff = lab - cand;
         float candC = length(cand.yz);
 
-        // Penalize hallucinating extra saturation onto neutral/low-chroma pixels
-        float overChroma = max(0.0f, candC - pixC - 0.015f);
-        float chromaPen = overChroma * overChroma * (1.5f + 6.0f * neutralGuard);
+        // Penalize hallucinating extra saturation onto neutral/pastel shirts & walls
+        float overChroma = max(0.0f, candC - pixC - 0.014f);
+        float chromaPen = overChroma * overChroma * (1.8f + 7.5f * max(neutralGuard, pastelCloth * 0.85f));
+        // Prevent bright pale-pink/neutral shirts from splitting into icy-blue (#CCE0FF) or warm-peach (#FBE2C8) patches
+        float pastelSplitPen = pinkNeutralCloth * (max(0.0f, -cand.z - 0.030f) * 1.15f + max(0.0f, cand.z - lab.z - 0.026f) * 0.95f);
 
-        // Soft semantic guard on face skin: cool blue/green swatches get penalized so monitor glare never turns cheeks blue
+        // Semantic guard on skin (face + hands + wrists + chest), inclusive across Fitzpatrick I-VI
+        // (including dim/cool deep skin): blocks cool blue/green, dead slate gray, and mauve wall ramps
+        // without biasing naturally cool-rosy fair skin or lips.
         float coolSwatch = clamp(-cand.y * 12.0f, 0.0f, 1.0f) + clamp(-cand.z * 10.0f, 0.0f, 1.0f);
-        float skinPen = skinHueGuard * coolSwatch * 0.055f;
+        float grayOnSkin = clamp((0.048f - candC) / 0.026f, 0.0f, 1.0f)
+                         * smoothstep(0.022f, 0.042f, pixC)
+                         * smoothstep(0.002f, 0.018f, pixC - candC);
+        float desatDef = max(0.0f, pixC - candC - 0.008f) * smoothstep(0.022f, 0.042f, pixC);
+        float mauveShift = max(0.0f, lab.z - cand.z - 0.009f)
+                         * smoothstep(0.014f, 0.034f, lab.z)
+                         * (1.0f - lipKeep);
+        float magentaOnSkin = clamp((cand.y - 0.088f) * 10.0f, 0.0f, 1.0f)
+                            * smoothstep(0.020f, 0.055f, cand.y - cand.z)
+                            * (1.0f - lipKeep);
+        float skinPen = skinHueGuard * (coolSwatch * 0.068f + grayOnSkin * 0.044f + desatDef * 0.42f + mauveShift * 0.50f + magentaOnSkin * 0.045f);
 
-        float d = diff.x * diff.x * wL + (diff.y * diff.y + diff.z * diff.z) * wC + chromaPen + skinPen;
+        // Eye guard: keep low-chroma sclera clean warm ivory/gray while preserving saturated blue/green irises
+        float eyePen = eyeGuard * scleraLike * coolSwatch * 0.11f;
+
+        // Lip guard: prevent cool shadow seams on lower lips from snapping to cyan/teal (keeps rosy hue intact)
+        float lipPen = lipKeep * coolSwatch * 0.08f;
+
+        // Dark hair guard: block Edge-Light reflections from snapping into teal/green swatches
+        float tealSwatch = clamp(-cand.y * 16.0f, 0.0f, 1.0f) + clamp(-cand.z * 6.0f, 0.0f, 1.0f) * step(cand.y, -0.005f);
+        float hairPen = darkHairGuard * tealSwatch * 0.055f;
+
+        float d = diff.x * diff.x * wL + (diff.y * diff.y + diff.z * diff.z) * wC + chromaPen + pastelSplitPen + skinPen + eyePen + lipPen + hairPen;
         if (d < bestDist) {
             bestDist = d;
             bestIdx = i;
@@ -342,8 +412,11 @@ kernel void cozy_pixel_stabilize(
     float dxSign = (p.mirror != 0u) ? -1.0f : 1.0f;
     FaceMasks fm = sampleFaceParseDual(parseA, parseB, camUV, fg, p);
 
-    // 1. Orphan-pixel cluster cleanup on smooth skin & hair
-    if ((fm.skin > 0.45f || fm.hair > 0.50f) && fm.feat < 0.15f && fm.glasses < 0.20f) {
+    // 1. Orphan-pixel cluster cleanup strictly on foreground non-feature/non-glasses cells
+    //    (when roomSplit == 0, maskTex is 1x1 white, so restrict cleanup to parsed skin/hair cells
+    //     to avoid destroying smooth ordered Bayer gradients on walls!)
+    float fgMaskStab = (p.roomSplit != 0u) ? maskTex.sample(linearClamp, camUV).r : max(fm.allSkin, fm.hair);
+    if (fgMaskStab > 0.35f && fm.feat < 0.15f && fm.glasses < 0.20f) {
         uint2 cL = uint2(max(int(cellGid.x) - 1, 0), cellGid.y);
         uint2 cR = uint2(min(cellGid.x + 1u, gridW - 1u), cellGid.y);
         uint2 cU = uint2(cellGid.x, max(int(cellGid.y) - 1, 0));

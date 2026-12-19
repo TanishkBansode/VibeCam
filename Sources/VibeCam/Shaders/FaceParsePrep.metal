@@ -17,13 +17,16 @@ constexpr sampler parseLinear(coord::normalized, address::clamp_to_edge, filter:
 
 inline float readElementSafe(const device uchar* raw, uint idx, uint dataType, uint maxElements) {
     if (idx >= maxElements) return 0.0f;
+    float v;
     if (dataType == 0u) {
-        return float(((const device half*)raw)[idx]);
+        v = float(((const device half*)raw)[idx]);
     } else if (dataType == 1u) {
-        return ((const device float*)raw)[idx];
+        v = ((const device float*)raw)[idx];
     } else {
-        return float(((const device int*)raw)[idx]);
+        v = float(((const device int*)raw)[idx]);
     }
+    // Guard against silent ANE FP16 NaN/Inf poisoning bilinear weights (0.0 * NaN == NaN) or softmax (+Inf - +Inf == NaN)
+    return isfinite(v) ? clamp(v, -30.0f, 30.0f) : 0.0f;
 }
 
 kernel void face_parse_logits(
@@ -33,11 +36,17 @@ kernel void face_parse_logits(
     texture2d<float, access::write> faceParseTexB [[texture(1)]],
     uint2                           gid           [[thread_position_in_grid]]
 ) {
-    if (gid.x >= u.width || gid.y >= u.height) return;
+    uint outW = faceParseTexA.get_width();
+    uint outH = faceParseTexA.get_height();
+    if (gid.x >= outW || gid.y >= outH) return;
 
-    uint pixelOffset = gid.y * u.rowStride + gid.x;
+    bool needScale = (u.width != outW) || (u.height != outH);
 
+    // Nearest-neighbor lookup when argmaxed or exact resolution match
     if (u.isArgmaxed != 0u) {
+        uint sx = needScale ? min(uint(float(gid.x) * float(u.width) / float(outW)), u.width - 1u) : gid.x;
+        uint sy = needScale ? min(uint(float(gid.y) * float(u.height) / float(outH)), u.height - 1u) : gid.y;
+        uint pixelOffset = sy * u.rowStride + sx;
         int cls = int(round(readElementSafe(rawBuf, pixelOffset, u.dataType, u.maxElements)));
         float skin    = (cls == 1 || cls == 7 || cls == 8) ? 1.0f : 0.0f;
         float nose    = (cls == 10) ? 1.0f : 0.0f;
@@ -53,10 +62,45 @@ kernel void face_parse_logits(
     }
 
     uint C = min(u.channels, 19u);
+    float logits[19];
     float maxLogit = -1e9f;
-    for (uint c = 0u; c < C; ++c) {
-        float v = readElementSafe(rawBuf, c * u.channelStride + pixelOffset, u.dataType, u.maxElements);
-        maxLogit = max(maxLogit, v);
+
+    if (needScale) {
+        // Exact PyTorch align_corners=True bilinear upsample (e.g. 64x64 -> 512x512) BEFORE softmax
+        float fx = (outW > 1u && u.width > 1u) ? (float(gid.x) * float(u.width - 1u) / float(outW - 1u)) : 0.0f;
+        float fy = (outH > 1u && u.height > 1u) ? (float(gid.y) * float(u.height - 1u) / float(outH - 1u)) : 0.0f;
+        uint x0 = min(uint(floor(fx)), u.width - 1u);
+        uint y0 = min(uint(floor(fy)), u.height - 1u);
+        uint x1 = min(x0 + 1u, u.width - 1u);
+        uint y1 = min(y0 + 1u, u.height - 1u);
+        float tx = fx - float(x0);
+        float ty = fy - float(y0);
+        float w00 = (1.0f - tx) * (1.0f - ty);
+        float w10 = tx * (1.0f - ty);
+        float w01 = (1.0f - tx) * ty;
+        float w11 = tx * ty;
+
+        uint o00 = y0 * u.rowStride + x0;
+        uint o10 = y0 * u.rowStride + x1;
+        uint o01 = y1 * u.rowStride + x0;
+        uint o11 = y1 * u.rowStride + x1;
+
+        for (uint c = 0u; c < C; ++c) {
+            uint base = c * u.channelStride;
+            float v = w00 * readElementSafe(rawBuf, base + o00, u.dataType, u.maxElements)
+                    + w10 * readElementSafe(rawBuf, base + o10, u.dataType, u.maxElements)
+                    + w01 * readElementSafe(rawBuf, base + o01, u.dataType, u.maxElements)
+                    + w11 * readElementSafe(rawBuf, base + o11, u.dataType, u.maxElements);
+            logits[c] = v;
+            maxLogit = max(maxLogit, v);
+        }
+    } else {
+        uint pixelOffset = gid.y * u.rowStride + gid.x;
+        for (uint c = 0u; c < C; ++c) {
+            float v = readElementSafe(rawBuf, c * u.channelStride + pixelOffset, u.dataType, u.maxElements);
+            logits[c] = v;
+            maxLogit = max(maxLogit, v);
+        }
     }
 
     float sumExp = 0.0f;
@@ -64,8 +108,7 @@ kernel void face_parse_logits(
     float eyesS = 0.0f, browS = 0.0f, lipsS = 0.0f, glasS = 0.0f;
 
     for (uint c = 0u; c < C; ++c) {
-        float v = readElementSafe(rawBuf, c * u.channelStride + pixelOffset, u.dataType, u.maxElements);
-        float e = exp(clamp(v - maxLogit, -30.0f, 0.0f));
+        float e = exp(clamp(logits[c] - maxLogit, -30.0f, 0.0f));
         sumExp += e;
 
         if (c == 1u || c == 7u || c == 8u) {
@@ -87,7 +130,7 @@ kernel void face_parse_logits(
         }
     }
 
-    float invSum = 1.0f / max(sumExp, 1e-6f);
+    float invSum = (isfinite(sumExp) && sumExp > 1e-6f) ? (1.0f / sumExp) : 0.0f;
     faceParseTexA.write(float4(skinS, noseS, neckS, hairS) * invSum, gid);
     faceParseTexB.write(float4(eyesS, browS, lipsS, glasS) * invSum, gid);
 }
@@ -109,8 +152,8 @@ kernel void face_parse_feather_dual(
     float2 invRes = 1.0f / float2(w, h);
     float2 uv = (float2(gid) + 0.5f) * invRes;
 
-    float fadeX = smoothstep(0.005f, 0.055f, uv.x) * smoothstep(0.995f, 0.945f, uv.x);
-    float fadeY = smoothstep(0.005f, 0.055f, uv.y) * smoothstep(0.995f, 0.945f, uv.y);
+    float fadeX = smoothstep(0.005f, 0.055f, uv.x) * (1.0f - smoothstep(0.945f, 0.995f, uv.x));
+    float fadeY = smoothstep(0.005f, 0.055f, uv.y) * (1.0f - smoothstep(0.945f, 0.995f, uv.y));
     float borderFade = fadeX * fadeY;
 
     float2 rA1 = invRes * 2.6f;

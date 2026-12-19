@@ -43,8 +43,8 @@ final class FaceParsingEngine {
             .cacheIntermediates: false,
             .workingColorSpace: NSNull()
         ])
-        // Starts at 1 MB (exact size of [1, 512, 512] Float32 argmax_out); grows automatically for 19-ch logits.
-        self.logitsBuffer = device.makeBuffer(length: 1 * 1024 * 1024, options: .storageModeShared)!
+        // Starts at 256 KB (comfortably fits [1, 19, 64, 64] FP16 logits = 155 KB); grows automatically if needed.
+        self.logitsBuffer = device.makeBuffer(length: 256 * 1024, options: .storageModeShared)!
 
         var pb: CVPixelBuffer?
         let attrs: [CFString: Any] = [
@@ -59,6 +59,13 @@ final class FaceParsingEngine {
             attrs as CFDictionary,
             &pb
         )
+        if let pb {
+            CVPixelBufferLockBaseAddress(pb, [])
+            if let base = CVPixelBufferGetBaseAddress(pb) {
+                memset(base, 0, CVPixelBufferGetBytesPerRow(pb) * Self.inputSize)
+            }
+            CVPixelBufferUnlockBaseAddress(pb, [])
+        }
         self.resized512Buffer = pb
 
         loadModelAsync()
@@ -69,56 +76,55 @@ final class FaceParsingEngine {
             guard let self else { return }
             autoreleasepool {
                 do {
-                    guard let urlToLoad = try CoreMLModelCache.compiledURL(packageName: "FaceParsing", tag: "FaceParsingEngine") else {
-                        print("[FaceParsingEngine] Model missing. Run ./scripts/fetch_faceparsing.sh.")
-                        return
-                    }
+                    let preferredPackages: [(String, [(MLComputeUnits, String)])] = [
+                        ("FaceParsing_logits64", [(.cpuAndNeuralEngine, ".cpuAndNeuralEngine"), (.all, ".all"), (.cpuAndGPU, ".cpuAndGPU")]),
+                        ("FaceParsing", [(.all, ".all"), (.cpuAndGPU, ".cpuAndGPU")])
+                    ]
 
-                    var warmupPB: CVPixelBuffer?
-                    CVPixelBufferCreate(
-                        kCFAllocatorDefault,
-                        Self.inputSize,
-                        Self.inputSize,
-                        kCVPixelFormatType_32BGRA,
-                        [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
-                         kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary,
-                        &warmupPB
-                    )
+                    var foundAny = false
+                    for (pkgName, candidates) in preferredPackages {
+                        guard let urlToLoad = try CoreMLModelCache.compiledURL(packageName: pkgName, tag: "FaceParsingEngine") else {
+                            continue
+                        }
+                        foundAny = true
+                        for (units, label) in candidates {
+                            do {
+                                let config = MLModelConfiguration()
+                                config.computeUnits = units
+                                let candidate = try MLModel(contentsOf: urlToLoad, configuration: config)
+                                let inName = candidate.modelDescription.inputDescriptionsByName.keys.sorted().first ?? "image"
+                                let outName = candidate.modelDescription.outputDescriptionsByName.keys.sorted().first ?? "logits"
 
-                    let candidates: [(MLComputeUnits, String)] = [(.all, ".all"), (.cpuAndGPU, ".cpuAndGPU")]
-                    for (units, label) in candidates {
-                        do {
-                            let config = MLModelConfiguration()
-                            config.computeUnits = units
-                            let candidate = try MLModel(contentsOf: urlToLoad, configuration: config)
-                            let inName = candidate.modelDescription.inputDescriptionsByName.keys.first ?? "image"
-                            let outName = candidate.modelDescription.outputDescriptionsByName.keys.first ?? "mask"
-
-                            if let pb = warmupPB {
-                                let testIn = try MLDictionaryFeatureProvider(dictionary: [
-                                    inName: MLFeatureValue(pixelBuffer: pb)
-                                ])
-                                let out = try candidate.prediction(from: testIn)
-                                guard let arr = out.featureValue(for: outName)?.multiArrayValue,
-                                      CoreMLModelCache.isOutputFinite(arr) else {
-                                    print("[FaceParsingEngine] computeUnits \(label) produced non-finite output; trying fallback...")
-                                    continue
+                                if let pb = self.resized512Buffer {
+                                    let testIn = try MLDictionaryFeatureProvider(dictionary: [
+                                        inName: MLFeatureValue(pixelBuffer: pb)
+                                    ])
+                                    let out = try candidate.prediction(from: testIn)
+                                    guard let arr = out.featureValue(for: outName)?.multiArrayValue,
+                                          CoreMLModelCache.isOutputFinite(arr) else {
+                                        print("[FaceParsingEngine] \(pkgName) \(label) produced non-finite output; trying fallback...")
+                                        continue
+                                    }
                                 }
-                            }
 
-                            self.stateLock.withLock {
-                                $0 = LoadedModel(model: candidate, inputName: inName, outputName: outName)
+                                self.stateLock.withLock {
+                                    $0 = LoadedModel(model: candidate, inputName: inName, outputName: outName)
+                                }
+                                print("[FaceParsingEngine] 19-Class BiSeNet READY (\(pkgName), input: '\(inName)', output: '\(outName)', computeUnits: \(label)).")
+                                return
+                            } catch {
+                                print("[FaceParsingEngine] \(pkgName) \(label) failed (\(error.localizedDescription)); trying fallback...")
                             }
-                            print("[FaceParsingEngine] 19-Class BiSeNet READY (input: '\(inName)', output: '\(outName)', computeUnits: \(label)).")
-                            return
-                        } catch {
-                            print("[FaceParsingEngine] computeUnits \(label) failed (\(error.localizedDescription)); trying fallback...")
                         }
                     }
 
-                    print("[FaceParsingEngine] Failed: no compatible MLComputeUnits for FaceParsing.")
+                    if !foundAny {
+                        print("[FaceParsingEngine] Model missing. Run ./scripts/fetch_faceparsing.sh.")
+                    } else {
+                        print("[FaceParsingEngine] Failed: no compatible MLComputeUnits for FaceParsing.")
+                    }
                 } catch {
-                    print("[FaceParsingEngine] Failed to compile/load FaceParsing.mlpackage: \(error)")
+                    print("[FaceParsingEngine] Failed to compile/load FaceParsing model: \(error)")
                 }
             }
         }
@@ -181,7 +187,12 @@ final class FaceParsingEngine {
                 let shape = outArr.shape.map { $0.intValue }
                 let strides = outArr.strides.map { $0.intValue }
                 let rank = shape.count
-                guard rank >= 2, strides[rank - 1] == 1 else { return empty }
+                guard rank >= 2,
+                      shape.allSatisfy({ $0 > 0 }),
+                      strides.allSatisfy({ $0 >= 0 }),
+                      strides[rank - 1] == 1 else {
+                    return empty
+                }
 
                 var uniforms = ParseUniforms()
                 let elemSize: Int
@@ -192,26 +203,37 @@ final class FaceParsingEngine {
                 default:       return empty
                 }
 
-                if rank == 4 && shape[1] >= 19 {
+                let c: Int
+                let h: Int
+                let w: Int
+                let cStride: Int
+                let rStride: Int
+                if rank == 4 && shape[1] >= 19 && shape[2] >= 32 && shape[3] >= 32 {
                     uniforms.isArgmaxed = 0
-                    uniforms.channels = UInt32(shape[1])
-                    uniforms.height = UInt32(shape[2])
-                    uniforms.width = UInt32(shape[3])
-                    uniforms.channelStride = UInt32(strides[1])
-                    uniforms.rowStride = UInt32(strides[2])
+                    c = shape[1]; h = shape[2]; w = shape[3]
+                    cStride = strides[1]; rStride = strides[2]
+                } else if rank == 3 && shape[0] >= 19 && shape[1] >= 32 && shape[2] >= 32 {
+                    uniforms.isArgmaxed = 0
+                    c = shape[0]; h = shape[1]; w = shape[2]
+                    cStride = strides[0]; rStride = strides[1]
                 } else {
                     uniforms.isArgmaxed = 1
-                    uniforms.channels = 1
-                    uniforms.height = UInt32(shape[rank - 2])
-                    uniforms.width = UInt32(shape[rank - 1])
-                    uniforms.channelStride = 0
-                    uniforms.rowStride = UInt32(strides[rank - 2])
+                    c = 1; h = shape[rank - 2]; w = shape[rank - 1]
+                    cStride = 0; rStride = strides[rank - 2]
                 }
 
-                guard uniforms.width == UInt32(Self.inputSize),
-                      uniforms.height == UInt32(Self.inputSize) else {
+                guard w >= 32, w <= Self.inputSize,
+                      h >= 32, h <= Self.inputSize,
+                      rStride >= w,
+                      (uniforms.isArgmaxed != 0 || cStride >= h * rStride) else {
                     return empty
                 }
+
+                uniforms.channels = UInt32(c)
+                uniforms.height = UInt32(h)
+                uniforms.width = UInt32(w)
+                uniforms.channelStride = UInt32(cStride)
+                uniforms.rowStride = UInt32(rStride)
 
                 var copiedBytes = 0
                 outArr.withUnsafeBytes { rawBuf in

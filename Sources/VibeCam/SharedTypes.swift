@@ -46,7 +46,7 @@ struct ShaderParams: Sendable {
     var paletteIndex: UInt32 = 0
     var mirror: UInt32 = 1
     var roomSplit: UInt32 = 1
-    var pixelSize: Float = 5.0
+    var pixelSize: Float = 4.0
 
     var ditherStrength: Float = 0.36
     var bgDim: Float = 0.56
@@ -153,35 +153,84 @@ enum CoreMLModelCache {
         print("[\(tag)] Compiling \(packageName).mlpackage (cached afterward)...")
         let t0 = CACurrentMediaTime()
         let tempCompiled = try MLModel.compileModel(at: pkgURL)
-        try? fm.removeItem(at: compiledURL)
-        try fm.copyItem(at: tempCompiled, to: compiledURL)
+        let stagingURL = dir.appendingPathComponent("\(packageName).mlmodelc.tmp")
+        try? fm.removeItem(at: stagingURL)
+        try fm.copyItem(at: tempCompiled, to: stagingURL)
         try? fm.removeItem(at: tempCompiled)
+        if fm.fileExists(atPath: compiledURL.path) {
+            _ = try fm.replaceItemAt(compiledURL, withItemAt: stagingURL)
+        } else {
+            try fm.moveItem(at: stagingURL, to: compiledURL)
+        }
         print(String(format: "[\(tag)] Compiled & cached \(packageName) in %.0f ms.", (CACurrentMediaTime() - t0) * 1000.0))
         return compiledURL
     }
 
-    /// Validates that a sample stride of an MLMultiArray output contains finite numbers (catches silent ANE FP16 NaN).
+    /// Validates that sampled elements of an MLMultiArray output are finite (catches silent ANE FP16 NaN),
+    /// respecting per-dimension strides so padded ANE buffers never inspect trailing padding bytes.
     static func isOutputFinite(_ arr: MLMultiArray) -> Bool {
-        let count = arr.count
-        guard count > 0 else { return false }
-        let strideStep = max(1, count / 1024)
+        let shape = arr.shape.map { $0.intValue }
+        let strides = arr.strides.map { $0.intValue }
+        let rank = shape.count
+        guard rank >= 2,
+              arr.count > 0,
+              shape.allSatisfy({ $0 > 0 }),
+              strides.allSatisfy({ $0 >= 0 }) else {
+            return false
+        }
+
+        let h = shape[rank - 2]
+        let w = shape[rank - 1]
+        let rowStride = strides[rank - 2]
+        let colStride = strides[rank - 1]
+        guard colStride == 1, rowStride >= w else { return false }
+
+        let yStep = max(1, h / 16)
+        let xStep = max(1, w / 16)
+        let leadingDims = Array(shape.dropLast(2))
+        let leadingStrides = Array(strides.dropLast(2))
+
+        if rank >= 3 && strides[rank - 3] < h * rowStride {
+            return false
+        }
+
         return arr.withUnsafeBytes { rawBuf -> Bool in
             guard let base = rawBuf.baseAddress else { return false }
+
+            func checkPlane<T: BinaryFloatingPoint>(ptr: UnsafePointer<T>, limit: Int, baseOffset: Int) -> Bool {
+                for y in Swift.stride(from: 0, to: h, by: yStep) {
+                    let rBase = baseOffset + y * rowStride
+                    for x in Swift.stride(from: 0, to: w, by: xStep) {
+                        let idx = rBase + x
+                        if idx < 0 || idx >= limit || !ptr[idx].isFinite { return false }
+                    }
+                }
+                return true
+            }
+
+            func walk<T: BinaryFloatingPoint>(ptr: UnsafePointer<T>, limit: Int, dim: Int, offset: Int) -> Bool {
+                if dim == leadingDims.count {
+                    return checkPlane(ptr: ptr, limit: limit, baseOffset: offset)
+                }
+                let count = leadingDims[dim]
+                let stride = leadingStrides[dim]
+                for i in 0..<count {
+                    if !walk(ptr: ptr, limit: limit, dim: dim + 1, offset: offset + i * stride) {
+                        return false
+                    }
+                }
+                return true
+            }
+
             switch arr.dataType {
             case .float16:
                 let p = base.assumingMemoryBound(to: Float16.self)
-                let limit = min(count, rawBuf.count / MemoryLayout<Float16>.stride)
-                for i in Swift.stride(from: 0, to: limit, by: strideStep) {
-                    if !p[i].isFinite { return false }
-                }
-                return true
+                let limit = rawBuf.count / MemoryLayout<Float16>.stride
+                return walk(ptr: p, limit: limit, dim: 0, offset: 0)
             case .float32:
                 let p = base.assumingMemoryBound(to: Float.self)
-                let limit = min(count, rawBuf.count / MemoryLayout<Float>.stride)
-                for i in Swift.stride(from: 0, to: limit, by: strideStep) {
-                    if !p[i].isFinite { return false }
-                }
-                return true
+                let limit = rawBuf.count / MemoryLayout<Float>.stride
+                return walk(ptr: p, limit: limit, dim: 0, offset: 0)
             case .int32:
                 return true
             default:
