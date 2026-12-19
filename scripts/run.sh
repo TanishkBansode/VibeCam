@@ -7,7 +7,6 @@ APP_DIR="$ROOT_DIR/.build/VibeCam.app"
 
 "$ROOT_DIR/scripts/fetch_syphon.sh"
 "$ROOT_DIR/scripts/fetch_faceparsing.sh"
-"$ROOT_DIR/scripts/fetch_lineart.sh"
 
 echo "[VibeCam] Building ($BUILD_CONFIG)..."
 cd "$ROOT_DIR"
@@ -31,7 +30,7 @@ fi
 
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 
-echo "[VibeCam] Launching app (19-class FaceParsing + Neural LineArt + Frequency Separation + Syphon)..."
+echo "[VibeCam] Launching CozyPixel (19-class FaceParsing + Scene Photometry + Frequency Separation + Syphon)..."
 VIBECAM_SHADER_DIR="$ROOT_DIR/Sources/VibeCam/Shaders" \
 VIBECAM_MODEL_DIR="$ROOT_DIR/Models" \
 VIBECAM_SYPHON_FRAMEWORK="$APP_DIR/Contents/Frameworks/Syphon.framework" \

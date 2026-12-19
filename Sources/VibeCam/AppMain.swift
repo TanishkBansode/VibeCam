@@ -13,29 +13,23 @@ final class AppState: ObservableObject {
     static let shared = AppState()
 
     private enum Keys {
-        static let mode          = "vibecam.mode"
         static let palette       = "vibecam.palette"
         static let onTwos        = "vibecam.onTwos"
         static let roomSplit     = "vibecam.roomSplit"
         static let depthEnabled  = "vibecam.depthEnabled.v4"
         static let mirror        = "vibecam.mirror"
         static let pixelSize     = "vibecam.pixelSize"
-        static let rimStrength   = "vibecam.rimStrength"
-        static let inkContrast   = "vibecam.inkContrast"
         static let zoom          = "vibecam.zoom"
         static let lightLift     = "vibecam.lightLift"
         static let cameraID      = "vibecam.cameraID"
     }
 
-    @Published var mode: VibeMode { didSet { saveAndSync() } }
     @Published var palette: PalettePreset { didSet { saveAndSync() } }
     @Published var onTwos: Bool { didSet { saveAndSync() } }
     @Published var roomSplit: Bool { didSet { saveAndSync() } }
     @Published var depthEnabled: Bool { didSet { saveAndSync() } }
     @Published var mirror: Bool { didSet { saveAndSync() } }
     @Published var pixelSize: Float { didSet { saveAndSync() } }
-    @Published var rimStrength: Float { didSet { saveAndSync() } }
-    @Published var inkContrast: Float { didSet { saveAndSync() } }
     @Published var zoom: Float { didSet { saveAndSync() } }
     @Published var lightLift: Float { didSet { saveAndSync() } }
 
@@ -53,7 +47,6 @@ final class AppState: ObservableObject {
     }
     @Published var syphonConnected: Bool = false
     @Published var faceParseReady: Bool = false
-    @Published var lineArtReady: Bool = false
     @Published var da3Ready: Bool = false
     let telemetryStore = TelemetryStore()
 
@@ -70,13 +63,6 @@ final class AppState: ObservableObject {
 
     private init() {
         let d = UserDefaults.standard
-        if let rawMode = d.object(forKey: Keys.mode) as? NSNumber,
-           let parsedMode = VibeMode(rawValue: rawMode.uint32Value) {
-            self.mode = parsedMode
-        } else {
-            self.mode = .spiderPrint
-        }
-
         if let rawPal = d.object(forKey: Keys.palette) as? NSNumber,
            let parsedPal = PalettePreset(rawValue: rawPal.uint32Value) {
             self.palette = parsedPal
@@ -90,8 +76,6 @@ final class AppState: ObservableObject {
         self.mirror       = (d.object(forKey: Keys.mirror) as? NSNumber)?.boolValue ?? true
         let savedPixel    = (d.object(forKey: Keys.pixelSize) as? NSNumber)?.floatValue ?? 5.0
         self.pixelSize    = savedPixel >= 3.0 ? savedPixel : 5.0
-        self.rimStrength  = (d.object(forKey: Keys.rimStrength) as? NSNumber)?.floatValue ?? 0.78
-        self.inkContrast  = (d.object(forKey: Keys.inkContrast) as? NSNumber)?.floatValue ?? 0.85
         let savedZoom     = (d.object(forKey: Keys.zoom) as? NSNumber)?.floatValue ?? 1.0
         self.zoom         = savedZoom >= 1.0 ? savedZoom : 1.0
         self.lightLift    = (d.object(forKey: Keys.lightLift) as? NSNumber)?.floatValue ?? 0.0
@@ -160,38 +144,29 @@ final class AppState: ObservableObject {
 
     func saveAndSync() {
         let d = UserDefaults.standard
-        d.set(Int(mode.rawValue), forKey: Keys.mode)
         d.set(Int(palette.rawValue), forKey: Keys.palette)
         d.set(onTwos, forKey: Keys.onTwos)
         d.set(roomSplit, forKey: Keys.roomSplit)
         d.set(depthEnabled, forKey: Keys.depthEnabled)
         d.set(mirror, forKey: Keys.mirror)
         d.set(pixelSize, forKey: Keys.pixelSize)
-        d.set(rimStrength, forKey: Keys.rimStrength)
-        d.set(inkContrast, forKey: Keys.inkContrast)
         d.set(zoom, forKey: Keys.zoom)
         d.set(lightLift, forKey: Keys.lightLift)
 
-        let m = mode.rawValue
         let pal = palette.rawValue
         let split: UInt32 = roomSplit ? 1 : 0
         let mir: UInt32 = mirror ? 1 : 0
         let px = pixelSize
-        let rim = rimStrength
-        let ink = inkContrast
         let zm = zoom
         let lift = lightLift
         let twos = onTwos
         let depthOn = depthEnabled
 
         renderer.updateConfig { params, onTwosFlag, depthFlag in
-            params.mode = m
             params.paletteIndex = pal
             params.roomSplit = split
             params.mirror = mir
             params.pixelSize = px
-            params.rimStrength = rim
-            params.inkContrast = ink
             params.zoom = zm
             params.lightLift = lift
             onTwosFlag = twos
@@ -234,8 +209,6 @@ final class AppState: ObservableObject {
                 if self.syphonConnected != connected { self.syphonConnected = connected }
                 let parsed = self.renderer.faceParsingEngine.isReady
                 if self.faceParseReady != parsed { self.faceParseReady = parsed }
-                let lined = self.renderer.lineArtEngine.isReady
-                if self.lineArtReady != lined { self.lineArtReady = lined }
                 let ready = self.renderer.depthEngine.isReady
                 if self.da3Ready != ready { self.da3Ready = ready }
                 let nextTelemetry = self.renderer.telemetry
@@ -258,9 +231,6 @@ final class AppState: ObservableObject {
                 return event
             }
             switch chars {
-            case "1": self.mode = .cozyPixel; return nil
-            case "2": self.mode = .spiderPrint; return nil
-            case "3": self.mode = .inkManga; return nil
             case "p": self.cyclePalette(); return nil
             case "t": self.onTwos.toggle(); return nil
             case "b": self.roomSplit.toggle(); return nil
@@ -328,15 +298,11 @@ struct ContentView: View {
             if state.showHUD {
                 VStack(spacing: 8) {
                     HStack(spacing: 10) {
-                        Picker("", selection: $state.mode) {
-                            ForEach(VibeMode.allCases) { m in
-                                Text(m.displayName).tag(m)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 280)
+                        Text("CozyPixel")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
 
-                        Button("Look: \(state.palette.lookName(for: state.mode)) [P]") {
+                        Button("Look: \(state.palette.lookName) [P]") {
                             state.cyclePalette()
                         }
 
@@ -349,27 +315,11 @@ struct ContentView: View {
                     .controlSize(.small)
 
                     HStack(spacing: 14) {
-                        if state.mode == .cozyPixel {
-                            HStack(spacing: 6) {
-                                Text("Pixel \(Int(state.pixelSize))px")
-                                    .font(.caption.monospacedDigit())
-                                Slider(value: $state.pixelSize, in: 3...10, step: 1)
-                                    .frame(width: 90)
-                            }
-                        } else if state.mode == .spiderPrint {
-                            HStack(spacing: 6) {
-                                Text("Rim \(Int(state.rimStrength * 100))%")
-                                    .font(.caption.monospacedDigit())
-                                Slider(value: $state.rimStrength, in: 0...1.4)
-                                    .frame(width: 90)
-                            }
-                        } else {
-                            HStack(spacing: 6) {
-                                Text("Ink \(Int(state.inkContrast * 100))%")
-                                    .font(.caption.monospacedDigit())
-                                Slider(value: $state.inkContrast, in: 0.3...1.4)
-                                    .frame(width: 90)
-                            }
+                        HStack(spacing: 6) {
+                            Text("Pixel \(Int(state.pixelSize))px")
+                                .font(.caption.monospacedDigit())
+                            Slider(value: $state.pixelSize, in: 3...10, step: 1)
+                                .frame(width: 90)
                         }
 
                         HStack(spacing: 6) {
@@ -391,15 +341,6 @@ struct ContentView: View {
                                 .fill(state.faceParseReady ? Color.mint : Color.gray)
                                 .frame(width: 6, height: 6)
                             Text(state.faceParseReady ? "Face 19c" : "Loading Face...")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-
-                        HStack(spacing: 5) {
-                            Circle()
-                                .fill(state.lineArtReady ? Color.purple : Color.gray)
-                                .frame(width: 6, height: 6)
-                            Text(state.lineArtReady ? "LineArt" : "Loading Ink...")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -456,7 +397,6 @@ struct MenuBarControls: View {
         } else if tel.fps > 0 {
             let neuralParts = [
                 state.faceParseReady ? String(format: "Face %.0fms", tel.faceParseMs) : nil,
-                (state.mode != .cozyPixel && state.lineArtReady) ? String(format: "Ink %.0fms", tel.lineArtMs) : nil,
                 (state.depthEnabled && state.da3Ready) ? String(format: "DA3 %.0fms", tel.depthMs) : nil
             ].compactMap { $0 }.joined(separator: " · ")
 
@@ -478,15 +418,9 @@ struct MenuBarControls: View {
 
         Divider()
 
-        Picker("Mode", selection: $state.mode) {
-            ForEach(VibeMode.allCases) { m in
-                Text(m.displayName).tag(m)
-            }
-        }
-
         Picker("Look / Palette", selection: $state.palette) {
             ForEach(PalettePreset.allCases) { p in
-                Text(p.lookName(for: state.mode)).tag(p)
+                Text(p.lookName).tag(p)
             }
         }
 

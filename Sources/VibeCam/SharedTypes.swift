@@ -15,21 +15,6 @@ struct CameraDeviceInfo: Identifiable, Hashable {
     let name: String
 }
 
-enum VibeMode: UInt32, CaseIterable, Identifiable {
-    case cozyPixel = 0
-    case spiderPrint = 1
-    case inkManga = 2
-
-    var id: UInt32 { rawValue }
-    var displayName: String {
-        switch self {
-        case .cozyPixel:   return "CozyPixel"
-        case .spiderPrint: return "Spider-Print"
-        case .inkManga:    return "InkManga"
-        }
-    }
-}
-
 enum PalettePreset: UInt32, CaseIterable, Identifiable {
     case tokyoNight = 0
     case warmSunset = 1
@@ -46,39 +31,26 @@ enum PalettePreset: UInt32, CaseIterable, Identifiable {
         }
     }
 
-    func lookName(for mode: VibeMode) -> String {
-        switch (mode, self) {
-        case (.cozyPixel, .tokyoNight):    return "Tokyo Lo-Fi 32"
-        case (.cozyPixel, .warmSunset):    return "Golden Hour 32"
-        case (.cozyPixel, .gameBoyWarm):   return "Stardew Oasis 32"
-        case (.cozyPixel, .lofiCream):     return "Espresso Cafe 32"
-        case (.spiderPrint, .tokyoNight):  return "Earth-1610 Brooklyn"
-        case (.spiderPrint, .warmSunset):  return "Earth-65 Gwen"
-        case (.spiderPrint, .gameBoyWarm): return "Mumbattan 70s Pulp"
-        case (.spiderPrint, .lofiCream):   return "Risograph Zine"
-        case (.inkManga, .tokyoNight):     return "Shonen Midnight"
-        case (.inkManga, .warmSunset):     return "Seinen Crimson"
-        case (.inkManga, .gameBoyWarm):    return "Cyber Emerald"
-        case (.inkManga, .lofiCream):      return "Vintage Tankobon"
+    var lookName: String {
+        switch self {
+        case .tokyoNight:  return "Tokyo Lo-Fi 32"
+        case .warmSunset:  return "Golden Hour 32"
+        case .gameBoyWarm: return "Stardew Oasis 32"
+        case .lofiCream:   return "Espresso Cafe 32"
         }
     }
 }
 
-/// Strictly 112 bytes (28 x 4-byte scalars). MUST match Common.metal struct ShaderParams identically.
+/// Strictly 88 bytes (22 x 4-byte scalars). MUST match Common.metal struct ShaderParams identically.
 struct ShaderParams: Sendable {
-    var mode: UInt32 = VibeMode.spiderPrint.rawValue
     var paletteIndex: UInt32 = 0
     var mirror: UInt32 = 1
     var roomSplit: UInt32 = 1
-
     var pixelSize: Float = 5.0
+
     var ditherStrength: Float = 0.36
     var bgDim: Float = 0.56
     var outlineStrength: Float = 0.85
-
-    var rimStrength: Float = 0.78
-    var halftoneScale: Float = 1.0
-    var kuwaharaRadius: Float = 4.2
     var time: Float = 0.0
 
     var srcWidth: UInt32 = 1280
@@ -92,12 +64,10 @@ struct ShaderParams: Sendable {
     var dispMin: Float = 0.1
 
     var dispMax: Float = 2.0
-    var inkContrast: Float = 0.85
     var portraitBeauty: Float = 0.88
-    var hasLineArt: UInt32 = 0
-
     var camAspect: Float = 16.0 / 9.0
     var faceParseFade: Float = 1.0
+
     var hasTemporalPrev: UInt32 = 0
     var resetStats: UInt32 = 1   // 1 = snap ScenePhotometry immediately, 0 = smooth temporal EMA
 }
@@ -136,7 +106,6 @@ struct TemporalUniforms: Sendable {
 struct RenderTelemetry: Sendable, Equatable {
     var fps: Double = 0
     var faceParseMs: Double = 0
-    var lineArtMs: Double = 0
     var depthMs: Double = 0
     var gpuMs: Double = 0
     var isIdlePaused: Bool = false

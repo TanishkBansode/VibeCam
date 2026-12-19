@@ -3,7 +3,6 @@
 using namespace metal;
 
 struct ShaderParams {
-    uint  mode;
     uint  paletteIndex;
     uint  mirror;
     uint  roomSplit;
@@ -11,9 +10,6 @@ struct ShaderParams {
     float ditherStrength;
     float bgDim;
     float outlineStrength;
-    float rimStrength;
-    float halftoneScale;
-    float kuwaharaRadius;
     float time;
     uint  srcWidth;
     uint  srcHeight;
@@ -24,9 +20,7 @@ struct ShaderParams {
     float depthStrength;
     float dispMin;
     float dispMax;
-    float inkContrast;
     float portraitBeauty;
-    uint  hasLineArt;
     float camAspect;
     float faceParseFade;
     uint  hasTemporalPrev;
@@ -196,29 +190,4 @@ inline float3 acesFilm(float3 x) {
     float d = 0.59f;
     float e = 0.14f;
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0f, 1.0f);
-}
-
-inline float2 halftoneCellCenterUV(float2 px, float dotFreq, float ca, float sa, float2 invRes) {
-    float2 rotP = float2(ca * px.x - sa * px.y, sa * px.x + ca * px.y);
-    float2 cellCenter = floor(rotP / dotFreq) + 0.5f;
-    float2 centerPx = float2(ca * cellCenter.x + sa * cellCenter.y,
-                            -sa * cellCenter.x + ca * cellCenter.y) * dotFreq;
-    return clamp(centerPx * invRes, 0.001f, 0.999f);
-}
-
-inline float halftoneCircle(float2 px, float dotFreq, float ca, float sa, float coverage, float maxR) {
-    float2 rotP = float2(ca * px.x - sa * px.y, sa * px.x + ca * px.y);
-    float2 local = fract(rotP / dotFreq) - 0.5f;
-    float r = maxR * sqrt(clamp(coverage, 0.0f, 1.0f));
-    float aa = 1.15f / max(dotFreq, 2.0f);
-    return 1.0f - smoothstep(r - aa, r + aa, length(local));
-}
-
-inline float4 rgbToCmyk(float3 rgb) {
-    float k = min(1.0f - rgb.r, min(1.0f - rgb.g, 1.0f - rgb.b));
-    float invK = max(1.0f - k, 1e-4f);
-    float c = (1.0f - rgb.r - k) / invK;
-    float m = (1.0f - rgb.g - k) / invK;
-    float y = (1.0f - rgb.b - k) / invK;
-    return clamp(float4(c, m, y, k), 0.0f, 1.0f);
 }
