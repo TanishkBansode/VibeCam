@@ -82,6 +82,34 @@ struct FaceGeomUniforms: Sendable {
     var headPose: SIMD4<Float>      = .zero // (yawRad, rollRad, landmarkWeight 0..1, reserved)
 }
 
+/// Strictly 208 bytes per hand (13 x SIMD4<Float>, 16-byte aligned). MUST match Common.metal struct HandPoseData.
+/// All coordinates live in raw unmirrored top-left camera UV space [0,1]x[0,1] matching `zoomedCamUV`.
+/// Missing/low-confidence joints are encoded as (-10, -10).
+struct HandPoseData: Sendable {
+    var bbox: SIMD4<Float> = .zero       // (minU, minV, maxU, maxV) expanded for conservative early-out
+    var meta: SIMD4<Float> = .zero       // (palmLenPhys, activeFlag, confScore, 0)
+    // 20 joints packed 2 per SIMD4 (indices 0..19)
+    var j0_1: SIMD4<Float>   = SIMD4(-10, -10, -10, -10)
+    var j2_3: SIMD4<Float>   = SIMD4(-10, -10, -10, -10)
+    var j4_5: SIMD4<Float>   = SIMD4(-10, -10, -10, -10)
+    var j6_7: SIMD4<Float>   = SIMD4(-10, -10, -10, -10)
+    var j8_9: SIMD4<Float>   = SIMD4(-10, -10, -10, -10)
+    var j10_11: SIMD4<Float> = SIMD4(-10, -10, -10, -10)
+    var j12_13: SIMD4<Float> = SIMD4(-10, -10, -10, -10)
+    var j14_15: SIMD4<Float> = SIMD4(-10, -10, -10, -10)
+    var j16_17: SIMD4<Float> = SIMD4(-10, -10, -10, -10)
+    var j18_19: SIMD4<Float> = SIMD4(-10, -10, -10, -10)
+    // xy = joint 20 (littleTip), zw = wrist extension point
+    var j20_ext: SIMD4<Float> = SIMD4(-10, -10, -10, -10)
+}
+
+/// Strictly 432 bytes (27 x SIMD4<Float>, 16-byte aligned). MUST match Common.metal struct HandMaskUniforms.
+struct HandMaskUniforms: Sendable {
+    var counts: SIMD4<Float> = .zero     // x = active hand count (0..2)
+    var hand0: HandPoseData = HandPoseData()
+    var hand1: HandPoseData = HandPoseData()
+}
+
 /// Strictly 32 bytes (8 x 4-byte scalars). MUST match FaceParsePrep.metal struct ParseUniforms identically.
 struct ParseUniforms: Sendable {
     var width: UInt32 = 512

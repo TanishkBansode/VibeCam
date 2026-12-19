@@ -173,6 +173,7 @@ kernel void cozy_pixel_cells(
     constant FaceGeomUniforms&       fg             [[buffer(1)]],
     constant float4*                 paletteLab     [[buffer(2)]],
     constant ScenePhotometry&        stats          [[buffer(3)]],
+    constant HandMaskUniforms&       hands          [[buffer(4)]],
     uint2                            cellGid        [[thread_position_in_grid]]
 ) {
     float cell = max(2.0f, round(p.pixelSize));
@@ -210,15 +211,20 @@ kernel void cozy_pixel_cells(
     float hairBaseOkL = hasHairStats ? clamp(stats.hairStats.x, 0.12f, 0.92f) : 0.22f;
 
     float mask = maskTex.sample(linearClamp, camUV).r;
+    float handGeo = evalHandGeo(camUV, hands, p.camAspect);
+    float nonFaceFeat = 1.0f - clamp(fm.hair + fm.eyes + fm.brows + fm.glasses, 0.0f, 1.0f);
+    float3 cPreLab = (handGeo > 0.005f) ? linearToOklab(srgbToLinear(col)) : float3(0.0f);
+    float handMaskEarly = gateHandMask(handGeo, mask, p.roomSplit, cPreLab) * nonFaceFeat;
     // Detect thin semi-transparent silhouette edges (e.g. fingernails over bright wall) so cMax never bleeds wall glare into tips
-    float notThinEdge = 1.0f - smoothstep(0.08f, 0.32f, mask) * (1.0f - smoothstep(0.58f, 0.92f, mask));
+    float notThinEdge = (1.0f - smoothstep(0.08f, 0.32f, mask) * (1.0f - smoothstep(0.58f, 0.92f, mask)))
+                      * (1.0f - handMaskEarly * 0.92f);
 
-    // Skew-aware PixelOE representative (protects nose/neck/skin & blonde/silver hair from dark edge crush!)
+    // Skew-aware PixelOE representative (protects nose/neck/skin/hands & blonde/silver hair from dark edge crush!)
     float spread = lMax - lMin;
     if (spread > 0.14f) {
         float lowSkew = (lMean - lMin) / (spread + 1e-4f);
         float hiSkew  = (lMax - lMean) / (spread + 1e-4f);
-        float skewGuard = 1.0f - clamp(fm.skin + fm.nose * 0.80f + fm.neck * 0.70f, 0.0f, 1.0f) * 0.78f;
+        float skewGuard = 1.0f - clamp(fm.skin + fm.nose * 0.80f + fm.neck * 0.70f + handMaskEarly * 0.90f, 0.0f, 1.0f) * 0.78f;
         bool isDarkHairEdge = (fm.hair > 0.35f && spread > 0.20f && hasHairStats && hairBaseOkL < 0.45f);
         if (lowSkew > 0.56f || isDarkHairEdge) {
             col = mix(col, cMin, smoothstep(0.14f, 0.34f, spread) * 0.65f * skewGuard);
@@ -257,7 +263,12 @@ kernel void cozy_pixel_cells(
     float3 keyDir = normalize(float3(-0.55f, -0.45f, 0.70f));
     float ndotl = dot(N, keyDir);
 
+    // Taper positive highlight sculpting on already-bright skin so side daylight never blows cheeks out to gray-blue
+    float lumaPre = luma(col);
     float faceSculpt = (ndotl - 0.54f) * 0.14f * (fm.skin + fm.nose * 0.8f) * fg.headPose.z;
+    if (faceSculpt > 0.0f) {
+        faceSculpt *= (1.0f - smoothstep(0.50f, 0.72f, lumaPre));
+    }
     // Calm flat walls: apply DA3 relief sculpting strictly to confident foreground / near subjects!
     if (p.hasDepth != 0u && p.depthStrength > 0.01f) {
         float fgReliefMask = baseFgFactor * smoothstep(0.32f, 0.65f, prox) * (1.0f - fm.skin * 0.65f);
@@ -265,14 +276,18 @@ kernel void cozy_pixel_cells(
     }
     col = clamp(col * (1.0f + faceSculpt), 0.0f, 1.0f);
 
-    // Evaluate foreground skin prior BEFORE roomTint using post-LIME + post-gamma aligned refL,
-    // strictly when roomSplit provides a real foreground mask (when OFF, maskTex is 1x1 white!).
+    // Evaluate hand capsule mask & fallback skin prior BEFORE roomTint so cool background tinting
+    // never turns thin fingertips, glossy nails, or bright palms blue-gray before protection kicks in!
     float rawUserSkinL = (statsValid && stats.skinStats.w > 0.25f) ? clamp(stats.skinStats.x, 0.18f, 0.85f) : 0.56f;
     float postGradeRefL = expectedSkinOkL(rawUserSkinL, limeGamma, p.lightLift, true);
     float3 preRoomLab = linearToOklab(srgbToLinear(col));
+    float handMask = gateHandMask(handGeo, mask, p.roomSplit, preRoomLab) * nonFaceFeat;
     float preMaskFg = (p.roomSplit != 0u) ? smoothstep(0.16f, 0.50f, mask) : 0.0f;
-    float fgSkinLike = (p.roomSplit != 0u) ? evalFgSkinPrior(preRoomLab, preMaskFg, fm, stats, postGradeRefL) : 0.0f;
-    float fgFactor = (p.roomSplit != 0u) ? max(baseFgFactor, fgSkinLike * 0.92f) : 1.0f;
+    float fgSkinLike = (p.roomSplit != 0u && p.hasFaceParse != 0u && p.faceParseFade > 0.25f)
+                     ? evalFgSkinPrior(preRoomLab, preMaskFg, fm, stats, postGradeRefL)
+                     : 0.0f;
+    float handOrPrior = max(handMask, fgSkinLike);
+    float fgFactor = (p.roomSplit != 0u) ? max(baseFgFactor, max(handMask * 0.96f, fgSkinLike * 0.92f)) : 1.0f;
 
     uint palIdx = min(p.paletteIndex, 3u);
     if (p.roomSplit != 0u) {
@@ -281,7 +296,7 @@ kernel void cozy_pixel_cells(
         float3 roomTint = (palIdx == 0u) ? float3(0.62f, 0.74f, 1.32f)
                         : (palIdx == 1u) ? float3(0.68f, 0.72f, 1.28f)
                         : (palIdx == 2u) ? float3(0.66f, 1.12f, 0.86f)
-                        :                  float3(0.84f, 0.78f, 0.96f);
+                        :                  float3(0.90f, 0.78f, 0.84f);
         float layerDim = p.bgDim;
         if (p.hasDepth != 0u) {
             float depthLayer = smoothstep(0.24f, 0.84f, prox);
@@ -293,17 +308,22 @@ kernel void cozy_pixel_cells(
     }
 
     float3 lab = linearToOklab(srgbToLinear(col));
-    float allSkinProtect = max(clamp(fm.skin + fm.nose * 0.90f + fm.neck * 0.80f, 0.0f, 1.0f), fgSkinLike);
+    // True semantic skin (parsed face/nose/neck + ANE hands) vs heuristic lower-neck/chest prior (`fgSkinLike`)
+    float realSkinMask = max(clamp(fm.skin + fm.nose * 0.90f + fm.neck * 0.80f, 0.0f, 1.0f), handMask);
+    float allSkinProtect = max(realSkinMask, fgSkinLike);
 
     // Gentle warm/cool hue shift ONLY outside skin, eyes, neutral pastel shirts & pale Room-Split-OFF walls
     float pixC = length(lab.yz);
-    float pastelCloth = fgFactor * (1.0f - allSkinProtect) * (1.0f - fm.hair) * (1.0f - smoothstep(0.055f, 0.115f, pixC));
+    // Use true semantic skin (`realSkinMask`: BiSeNet face/nose/neck + ANE hands) aggressively; keep
+    // heuristic `fgSkinLike` gentler so blush-pink/cream shirts matching `skinStats` stay cohesive cloth!
+    float skinClothMask = max(realSkinMask, fgSkinLike * 0.35f);
+    float pastelCloth = fgFactor * (1.0f - skinClothMask) * (1.0f - fm.hair) * (1.0f - smoothstep(0.055f, 0.115f, pixC));
     float bgNeutralCalm = (1.0f - fgFactor) * (1.0f - smoothstep(0.030f, 0.080f, pixC));
     float shadowAmt = 1.0f - smoothstep(0.18f, 0.56f, lab.x);
     float hiAmt     = smoothstep(0.62f, 0.92f, lab.x) * (1.0f - bgNeutralCalm * 0.65f);
-    float shiftGate = (1.0f - fm.eyes) * (1.0f - allSkinProtect * 0.88f) * (1.0f - pastelCloth * 0.82f);
+    float shiftGate = (1.0f - fm.eyes) * (1.0f - skinClothMask * 0.88f) * (1.0f - pastelCloth * 0.82f);
     lab.z += (hiAmt * 0.012f - shadowAmt * 0.014f) * shiftGate;
-    lab.y += (hiAmt * 0.006f) * allSkinProtect;
+    lab.y += (hiAmt * 0.006f) * realSkinMask;
 
     float bayer = BAYER4[(cellGid.y & 3u) * 4u + (cellGid.x & 3u)] - 0.5f;
     float noiseN = statsValid ? smoothstep(0.012f, 0.045f, stats.lightingMeta.y) : 0.0f;
@@ -321,15 +341,18 @@ kernel void cozy_pixel_cells(
     //  4. Prevents dark hair Edge-Light reflections from snapping to teal/green!
     uint palBase = palIdx * 32u;
     float neutralGuard = clamp((0.088f - pixC) / 0.056f, 0.0f, 1.0f);
-    float skinHueGuard = allSkinProtect;
+    float skinHueGuard = max(realSkinMask, fgSkinLike * 0.25f);
+    float refSkinC = (statsValid && stats.skinStats.w > 0.25f) ? length(stats.skinStats.yz) : 0.06f;
+    float warmRefSkin = smoothstep(0.028f, 0.044f, refSkinC);
     float eyeGuard = clamp(fm.eyes, 0.0f, 1.0f);
     float scleraLike = (1.0f - smoothstep(0.045f, 0.105f, pixC)) * (1.0f - clamp(fm.glasses, 0.0f, 1.0f));
     float lipKeep = clamp(fm.lips, 0.0f, 1.0f);
+    float lipMargin = smoothstep(0.08f, 0.45f, fm.lips);
     float darkHairGuard = hasHairStats
                         ? clamp(fm.hair, 0.0f, 1.0f) * (1.0f - smoothstep(0.26f, 0.45f, hairBaseOkL)) * smoothstep(-0.04f, -0.005f, lab.y)
                         : 0.0f;
     float pinkNeutralCloth = pastelCloth * smoothstep(-0.010f, 0.025f, lab.y) * smoothstep(-0.025f, 0.005f, lab.z);
-    float wL = mix(1.65f, 1.85f, allSkinProtect);
+    float wL = mix(1.65f, 1.85f, skinClothMask);
     float wC = 1.25f;
 
     float bestDist = 1e9f;
@@ -340,33 +363,41 @@ kernel void cozy_pixel_cells(
         float3 diff = lab - cand;
         float candC = length(cand.yz);
 
-        // Penalize hallucinating extra saturation onto neutral/pastel shirts & walls
+        // Penalize hallucinating extra saturation onto neutral/pastel shirts & walls.
+        // Relax overChroma on TRUE semantic face/hand skin (`realSkinMask`) and glossy lip highlights
+        // (`lipMargin`), NOT heuristic `fgSkinLike`, so pale pink shirts never turn orange and lip
+        // highlights never drop to cool lavender/gray!
         float overChroma = max(0.0f, candC - pixC - 0.014f);
-        float chromaPen = overChroma * overChroma * (1.8f + 7.5f * max(neutralGuard, pastelCloth * 0.85f));
+        float semanticChromaRelax = max(realSkinMask * 0.92f, lipMargin * 0.85f);
+        float chromaPen = overChroma * overChroma
+                        * (1.8f + 7.5f * max(neutralGuard * (1.0f - semanticChromaRelax), pastelCloth * 0.85f))
+                        * (1.0f - max(realSkinMask * 0.85f, lipMargin * 0.72f));
         // Prevent bright pale-pink/neutral shirts from splitting into icy-blue (#CCE0FF) or warm-peach (#FBE2C8) patches
         float pastelSplitPen = pinkNeutralCloth * (max(0.0f, -cand.z - 0.030f) * 1.15f + max(0.0f, cand.z - lab.z - 0.026f) * 0.95f);
 
         // Semantic guard on skin (face + hands + wrists + chest), inclusive across Fitzpatrick I-VI
-        // (including dim/cool deep skin): blocks cool blue/green, dead slate gray, and mauve wall ramps
-        // without biasing naturally cool-rosy fair skin or lips.
+        // (including dim/cool deep skin AND cool window-washed cheeks where pixC drops locally while
+        // the speaker's own `refSkinC` is warm): blocks cool blue/green, dead slate gray, and mauve wall ramps.
         float coolSwatch = clamp(-cand.y * 12.0f, 0.0f, 1.0f) + clamp(-cand.z * 10.0f, 0.0f, 1.0f);
-        float grayOnSkin = clamp((0.048f - candC) / 0.026f, 0.0f, 1.0f)
-                         * smoothstep(0.022f, 0.042f, pixC)
-                         * smoothstep(0.002f, 0.018f, pixC - candC);
+        float skinWarmExpect = max(smoothstep(0.022f, 0.042f, pixC), realSkinMask * warmRefSkin);
+        float grayDiffGate = max(smoothstep(0.002f, 0.018f, pixC - candC), realSkinMask * warmRefSkin * smoothstep(0.004f, 0.020f, refSkinC - candC));
+        float grayOnSkin = clamp((0.048f - candC) / 0.026f, 0.0f, 1.0f) * skinWarmExpect * grayDiffGate;
         float desatDef = max(0.0f, pixC - candC - 0.008f) * smoothstep(0.022f, 0.042f, pixC);
         float mauveShift = max(0.0f, lab.z - cand.z - 0.009f)
                          * smoothstep(0.014f, 0.034f, lab.z)
                          * (1.0f - lipKeep);
+        // On true semantic skin washed out by a cool sky window (b < 0.020), keep mauve wall swatches off cheeks
+        float windowBleachGuard = realSkinMask * warmRefSkin * (1.0f - lipKeep) * max(0.0f, 0.036f - cand.z) * 0.85f;
         float magentaOnSkin = clamp((cand.y - 0.088f) * 10.0f, 0.0f, 1.0f)
                             * smoothstep(0.020f, 0.055f, cand.y - cand.z)
                             * (1.0f - lipKeep);
-        float skinPen = skinHueGuard * (coolSwatch * 0.068f + grayOnSkin * 0.044f + desatDef * 0.42f + mauveShift * 0.50f + magentaOnSkin * 0.045f);
+        float skinPen = skinHueGuard * (coolSwatch * 0.068f + grayOnSkin * 0.048f + desatDef * 0.42f + mauveShift * 0.50f + windowBleachGuard + magentaOnSkin * 0.045f);
 
         // Eye guard: keep low-chroma sclera clean warm ivory/gray while preserving saturated blue/green irises
         float eyePen = eyeGuard * scleraLike * coolSwatch * 0.11f;
 
-        // Lip guard: prevent cool shadow seams on lower lips from snapping to cyan/teal (keeps rosy hue intact)
-        float lipPen = lipKeep * coolSwatch * 0.08f;
+        // Lip guard: block cool lavender/cyan/sage wall swatches on cool specular lip highlights & mouth corners
+        float lipPen = lipMargin * coolSwatch * 0.22f;
 
         // Dark hair guard: block Edge-Light reflections from snapping into teal/green swatches
         float tealSwatch = clamp(-cand.y * 16.0f, 0.0f, 1.0f) + clamp(-cand.z * 6.0f, 0.0f, 1.0f) * step(cand.y, -0.005f);
@@ -433,15 +464,18 @@ kernel void cozy_pixel_stabilize(
         }
     }
 
-    // 2. Temporal palette hysteresis
+    // 2. Chroma-aware temporal palette hysteresis: suppresses subtle 1-step lightness flicker
+    //    without freezing stale neutral/mauve wall swatches across moving skin (all 4 palettes!).
     if (p.hasTemporalPrev != 0u) {
         float4 prevSample = cellPrevTex.read(cellGid);
         uint prevIdx = uint(clamp(round(prevSample.a * 31.0f), 0.0f, 31.0f));
         if (prevIdx != curIdx) {
             float3 curLab  = paletteLab[palBase + curIdx].xyz;
             float3 prevLab = paletteLab[palBase + prevIdx].xyz;
-            float delta = length(curLab - prevLab);
-            float deadband = mix(0.055f, 0.088f, max(fm.allSkin, fm.hair)) * (1.0f - fm.feat * 0.70f);
+            float dL = abs(curLab.x - prevLab.x);
+            float dC = length(curLab.yz - prevLab.yz);
+            float delta = sqrt(dL * dL + (dC * 2.4f) * (dC * 2.4f));
+            float deadband = mix(0.045f, 0.060f, max(fm.allSkin, fm.hair)) * (1.0f - fm.feat * 0.70f);
             if (delta < deadband) {
                 curIdx = prevIdx;
             }

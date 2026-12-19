@@ -271,6 +271,16 @@ final class FaceBoxTracker {
 final class VisionEngine {
     private let faceLandmarksRequest: VNDetectFaceLandmarksRequest
     private let segmentationRequest: VNGeneratePersonSegmentationRequest
+    private let handPoseRequest: VNDetectHumanHandPoseRequest
+
+    private static let handJointOrder: [VNHumanHandPoseObservation.JointName] = [
+        .wrist,
+        .thumbCMC, .thumbMP, .thumbIP, .thumbTip,
+        .indexMCP, .indexPIP, .indexDIP, .indexTip,
+        .middleMCP, .middlePIP, .middleDIP, .middleTip,
+        .ringMCP, .ringPIP, .ringDIP, .ringTip,
+        .littleMCP, .littlePIP, .littleDIP, .littleTip
+    ]
 
     init() {
         let lmReq = VNDetectFaceLandmarksRequest()
@@ -282,6 +292,10 @@ final class VisionEngine {
         seg.qualityLevel = .balanced
         seg.outputPixelFormat = kCVPixelFormatType_OneComponent8
         self.segmentationRequest = seg
+
+        let handReq = VNDetectHumanHandPoseRequest()
+        handReq.maximumHandCount = 2
+        self.handPoseRequest = handReq
     }
 
     private static func toCamUV(point: CGPoint, box: CGRect) -> SIMD2<Float> {
@@ -449,6 +463,90 @@ final class VisionEngine {
             } catch {
                 return nil
             }
+        }
+    }
+
+    private static func packHandPose(_ obs: VNHumanHandPoseObservation, camAspect: Float) -> HandPoseData? {
+        guard let recognized = try? obs.recognizedPoints(.all) else { return nil }
+        let missing = SIMD2<Float>(-10.0, -10.0)
+        var pts = [SIMD2<Float>](repeating: missing, count: 21)
+        var minU: Float = 1e9, minV: Float = 1e9, maxU: Float = -1e9, maxV: Float = -1e9
+        var validCount = 0
+        var confSum: Float = 0.0
+
+        for (i, name) in handJointOrder.enumerated() {
+            guard let rp = recognized[name], rp.confidence > 0.20 else { continue }
+            let u = Float(rp.location.x)
+            let v = Float(1.0 - rp.location.y) // Vision bottom-left -> top-left camera UV
+            guard u.isFinite, v.isFinite, u >= -0.5, u <= 1.5, v >= -0.5, v <= 1.5 else { continue }
+            pts[i] = SIMD2<Float>(u, v)
+            minU = min(minU, u); maxU = max(maxU, u)
+            minV = min(minV, v); maxV = max(maxV, v)
+            validCount += 1
+            confSum += rp.confidence
+        }
+
+        // Need wrist + middleMCP + enough joints for a reliable palm/finger capsule
+        guard validCount >= 6, pts[0].x >= -0.5, pts[9].x >= -0.5 else { return nil }
+        let dx = (pts[0].x - pts[9].x) * camAspect
+        let dy = pts[0].y - pts[9].y
+        let palmLen = hypot(dx, dy)
+        guard palmLen.isFinite, palmLen >= 0.025, palmLen <= 0.85 else { return nil }
+
+        let dir = pts[0] - pts[9]
+        let wristExt = pts[0] + dir * 0.42
+        let padV = palmLen * 0.58
+        let padU = padV / max(camAspect, 0.25)
+        let bMinU = max(0.0, min(minU, wristExt.x) - padU)
+        let bMaxU = min(1.0, max(maxU, wristExt.x) + padU)
+        let bMinV = max(0.0, min(minV, wristExt.y) - padV)
+        let bMaxV = min(1.0, max(maxV, wristExt.y) + padV)
+
+        var h = HandPoseData()
+        h.bbox = SIMD4<Float>(bMinU, bMinV, bMaxU, bMaxV)
+        h.meta = SIMD4<Float>(palmLen, 1.0, confSum / Float(validCount), 0.0)
+        h.j0_1   = SIMD4<Float>(pts[0].x,  pts[0].y,  pts[1].x,  pts[1].y)
+        h.j2_3   = SIMD4<Float>(pts[2].x,  pts[2].y,  pts[3].x,  pts[3].y)
+        h.j4_5   = SIMD4<Float>(pts[4].x,  pts[4].y,  pts[5].x,  pts[5].y)
+        h.j6_7   = SIMD4<Float>(pts[6].x,  pts[6].y,  pts[7].x,  pts[7].y)
+        h.j8_9   = SIMD4<Float>(pts[8].x,  pts[8].y,  pts[9].x,  pts[9].y)
+        h.j10_11 = SIMD4<Float>(pts[10].x, pts[10].y, pts[11].x, pts[11].y)
+        h.j12_13 = SIMD4<Float>(pts[12].x, pts[12].y, pts[13].x, pts[13].y)
+        h.j14_15 = SIMD4<Float>(pts[14].x, pts[14].y, pts[15].x, pts[15].y)
+        h.j16_17 = SIMD4<Float>(pts[16].x, pts[16].y, pts[17].x, pts[17].y)
+        h.j18_19 = SIMD4<Float>(pts[18].x, pts[18].y, pts[19].x, pts[19].y)
+        h.j20_ext = SIMD4<Float>(pts[20].x, pts[20].y, wristExt.x, wristExt.y)
+        return h
+    }
+
+    /// Detects up to 2 hands (21 joints each) on Apple Neural Engine, packed in raw top-left camera UV space.
+    /// Runs on its own disjoint request instance so it executes in parallel with face landmarks and segmentation.
+    func detectHandsSync(pixelBuffer: CVPixelBuffer) -> HandMaskUniforms {
+        autoreleasepool {
+            let w = Float(max(1, CVPixelBufferGetWidth(pixelBuffer)))
+            let h = Float(max(1, CVPixelBufferGetHeight(pixelBuffer)))
+            let camAspect = w / h
+
+            var out = HandMaskUniforms()
+            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, options: [:])
+            do {
+                try handler.perform([handPoseRequest])
+                guard let obs = handPoseRequest.results, !obs.isEmpty else { return out }
+                var packed = [HandPoseData]()
+                packed.reserveCapacity(2)
+                for o in obs {
+                    if let p = Self.packHandPose(o, camAspect: camAspect) {
+                        packed.append(p)
+                        if packed.count == 2 { break }
+                    }
+                }
+                if packed.count >= 1 { out.hand0 = packed[0] }
+                if packed.count >= 2 { out.hand1 = packed[1] }
+                out.counts = SIMD4<Float>(Float(packed.count), 0.0, 0.0, 0.0)
+            } catch {
+                return out
+            }
+            return out
         }
     }
 }

@@ -35,6 +35,31 @@ struct FaceGeomUniforms {
     float4 headPose;      // (yawRad, rollRad, landmarkWeight 0..1, reserved)
 };
 
+/// Strictly 208 bytes per hand (13 x float4, 16-byte aligned). Matches SharedTypes.swift HandPoseData.
+/// Joints stored in raw unmirrored top-left camera UV space; missing joints encoded as (-10, -10).
+struct HandPoseData {
+    float4 bbox;
+    float4 meta;     // (palmLenPhys, activeFlag, confScore, 0)
+    float4 j0_1;
+    float4 j2_3;
+    float4 j4_5;
+    float4 j6_7;
+    float4 j8_9;
+    float4 j10_11;
+    float4 j12_13;
+    float4 j14_15;
+    float4 j16_17;
+    float4 j18_19;
+    float4 j20_ext;  // xy = joint 20 (littleTip), zw = wrist extension
+};
+
+/// Strictly 432 bytes (27 x float4, 16-byte aligned). Matches SharedTypes.swift HandMaskUniforms.
+struct HandMaskUniforms {
+    float4 counts;   // x = active hand count (0..2)
+    HandPoseData hand0;
+    HandPoseData hand1;
+};
+
 /// Strictly 64 bytes (4 x float4). Computed on GPU once/frame by SceneStatsPrep.metal (0.02 ms),
 /// temporally EMA-smoothed in-place (zero CPU readback, zero exposure flicker).
 struct ScenePhotometry {
@@ -266,4 +291,138 @@ inline float evalFgSkinPrior(
     float baseMatch = lGateBase * max(chromaGate * smoothstep(0.004f, 0.020f, lab.z), warmPolarity * 0.72f);
     float palmMatch = lGatePalm * palmChromaTight * smoothstep(0.008f, 0.022f, lab.z);
     return fgFactor * (1.0f - nonSkinFeat) * pinkClothReject * max(baseMatch, palmMatch);
+}
+
+inline float handSegDist(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-8f), 0.0f, 1.0f);
+    return length(pa - ba * h);
+}
+
+inline float evalSingleHandMask(float2 camUV, constant HandPoseData& h, float camAspect) {
+    if (h.meta.y < 0.5f) return 0.0f;
+    if (camUV.x < h.bbox.x || camUV.x > h.bbox.z || camUV.y < h.bbox.y || camUV.y > h.bbox.w) return 0.0f;
+
+    float aspect = max(camAspect, 0.1f);
+    float palmLen = max(h.meta.x, 0.025f);
+    float2 p = float2(camUV.x * aspect, camUV.y);
+
+    float2 j[21];
+    j[0]  = h.j0_1.xy;  j[1]  = h.j0_1.zw;
+    j[2]  = h.j2_3.xy;  j[3]  = h.j2_3.zw;
+    j[4]  = h.j4_5.xy;  j[5]  = h.j4_5.zw;
+    j[6]  = h.j6_7.xy;  j[7]  = h.j6_7.zw;
+    j[8]  = h.j8_9.xy;  j[9]  = h.j8_9.zw;
+    j[10] = h.j10_11.xy; j[11] = h.j10_11.zw;
+    j[12] = h.j12_13.xy; j[13] = h.j12_13.zw;
+    j[14] = h.j14_15.xy; j[15] = h.j14_15.zw;
+    j[16] = h.j16_17.xy; j[17] = h.j16_17.zw;
+    j[18] = h.j18_19.xy; j[19] = h.j18_19.zw;
+    j[20] = h.j20_ext.xy;
+    float2 wristExt = h.j20_ext.zw;
+
+    // Capture validity flags BEFORE aspect scaling so off-left-edge joints never trigger sentinel falsely!
+    bool validJ[21];
+    #pragma unroll
+    for (int i = 0; i < 21; ++i) {
+        validJ[i] = (j[i].x > -5.0f);
+        if (validJ[i]) j[i].x *= aspect;
+    }
+    bool validExt = (wristExt.x > -5.0f);
+    if (validExt) wristExt.x *= aspect;
+
+    float minSD = 1e6f;
+
+    // 1. Watertight 6-vertex palm polygon SDF (winding-independent via Inigo Quilez sdPolygon),
+    //    with palm-fan capsule fallback if a single knuckle is occluded/low-confidence.
+    int pIdx[6] = { 0, 1, 5, 9, 13, 17 };
+    bool allPalmValid = true;
+    #pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        if (!validJ[pIdx[k]]) allPalmValid = false;
+    }
+    if (allPalmValid) {
+        float2 v0 = j[pIdx[0]];
+        float d2 = dot(p - v0, p - v0);
+        float sgn = 1.0f;
+        for (int i = 0, k = 5; i < 6; k = i, ++i) {
+            float2 vi = j[pIdx[i]];
+            float2 vk = j[pIdx[k]];
+            float2 e = vk - vi;
+            float2 w = p - vi;
+            float2 b = w - e * clamp(dot(w, e) / max(dot(e, e), 1e-8f), 0.0f, 1.0f);
+            d2 = min(d2, dot(b, b));
+            bool c1 = (p.y >= vi.y);
+            bool c2 = (p.y <  vk.y);
+            bool c3 = (e.x * w.y > e.y * w.x);
+            if ((c1 && c2 && c3) || (!c1 && !c2 && !c3)) sgn = -sgn;
+        }
+        float palmSD = sgn * sqrt(max(d2, 0.0f)) - palmLen * 0.09f;
+        minSD = min(minSD, palmSD);
+    } else if (validJ[0]) {
+        #pragma unroll
+        for (int k = 1; k < 6; ++k) {
+            if (validJ[pIdx[k]]) {
+                minSD = min(minSD, handSegDist(p, j[0], j[pIdx[k]]) - palmLen * 0.22f);
+            }
+        }
+    }
+
+    // 2. Inner wrist extension capsule
+    if (validJ[0] && validExt) {
+        float wristSD = handSegDist(p, j[0], wristExt) - palmLen * 0.30f;
+        minSD = min(minSD, wristSD);
+    }
+
+    // 3. Snug anatomically tapered capsules for thumb + 4 fingers (covers tips & fingernails without wall halo!)
+    const float baseR[5] = { 0.148f, 0.125f, 0.125f, 0.118f, 0.105f };
+    const float tipR[5]  = { 0.125f, 0.104f, 0.104f, 0.098f, 0.086f };
+
+    #pragma unroll
+    for (int f = 0; f < 5; ++f) {
+        int b = 1 + f * 4;
+        if (f == 0 && validJ[0] && validJ[1]) {
+            minSD = min(minSD, handSegDist(p, j[0], j[1]) - palmLen * 0.16f);
+        }
+        #pragma unroll
+        for (int s = 0; s < 3; ++s) {
+            if (validJ[b + s] && validJ[b + s + 1]) {
+                float r = palmLen * mix(baseR[f], tipR[f], float(s) * 0.5f);
+                minSD = min(minSD, handSegDist(p, j[b + s], j[b + s + 1]) - r);
+            }
+        }
+    }
+
+    return 1.0f - smoothstep(-0.004f * palmLen, 0.020f * palmLen, minSD);
+}
+
+/// Evaluates pure geometric hand-capsule SDF [0..1] (call once per pixel/cell and reuse with `gateHandMask`).
+inline float evalHandGeo(float2 camUV, constant HandMaskUniforms& hands, float camAspect) {
+    if (hands.counts.x < 0.5f) return 0.0f;
+    float m = evalSingleHandMask(camUV, hands.hand0, camAspect);
+    if (hands.counts.x > 1.5f) {
+        m = max(m, evalSingleHandMask(camUV, hands.hand1, camAspect));
+    }
+    return m;
+}
+
+/// Applies foreground silhouette & held-object (blue phone / green mug) gating to a geometric hand mask.
+inline float gateHandMask(float handGeo, float personMask, uint roomSplit, float3 lab) {
+    if (handGeo <= 0.005f) return 0.0f;
+    float segGate = (roomSplit != 0u) ? smoothstep(0.18f, 0.48f, personMask) : 1.0f;
+    float nonHeldObj = (1.0f - smoothstep(0.015f, 0.055f, -lab.y))
+                     * (1.0f - smoothstep(0.025f, 0.070f, -lab.z));
+    return handGeo * segGate * nonHeldObj;
+}
+
+inline float evalHandMask(
+    float2                     camUV,
+    constant HandMaskUniforms& hands,
+    float                      camAspect,
+    float                      personMask,
+    uint                       roomSplit,
+    float3                     lab
+) {
+    return gateHandMask(evalHandGeo(camUV, hands, camAspect), personMask, roomSplit, lab);
 }

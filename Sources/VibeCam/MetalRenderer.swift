@@ -41,6 +41,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
     private let computeQueue       = DispatchQueue(label: "com.vibecam.metal.compute", qos: .userInteractive, autoreleaseFrequency: .workItem)
     private let parseQueue         = DispatchQueue(label: "com.vibecam.coreml.faceparsing", qos: .userInteractive, autoreleaseFrequency: .workItem)
     private let depthQueue         = DispatchQueue(label: "com.vibecam.coreml.da3", qos: .userInteractive, autoreleaseFrequency: .workItem)
+    private let handQueue          = DispatchQueue(label: "com.vibecam.vision.handpose", qos: .userInteractive, autoreleaseFrequency: .workItem)
     private let shaderCompileQueue = DispatchQueue(label: "com.vibecam.metal.shadercompile", qos: .userInitiated, autoreleaseFrequency: .workItem)
 
     private struct SendableMetalTexture: @unchecked Sendable {
@@ -475,9 +476,19 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
         let depthResultBox = OSAllocatedUnfairLock<DepthInferenceResult>(
             initialState: DepthInferenceResult(valid: false, dispMin: 0.1, dispMax: 2.0, inferenceMs: 0)
         )
+        let handUniformsBox = OSAllocatedUnfairLock<HandMaskUniforms>(initialState: HandMaskUniforms())
 
         let group = DispatchGroup()
         let sendablePB = SendablePixelBuffer(buffer: pixelBuffer)
+
+        // Run ANE hand pose (~3.8-7.7 ms) in parallel with FaceParsing, DA3, and PersonSeg (0.0 ms spatial drift!)
+        group.enter()
+        handQueue.async { [weak self] in
+            defer { group.leave() }
+            guard let self else { return }
+            let hands = self.vision.detectHandsSync(pixelBuffer: sendablePB.buffer)
+            handUniformsBox.withLock { $0 = hands }
+        }
 
         // Always run fast ANE face landmarks (~1.5 ms) so eye catchlights & analytic 3D normal work immediately!
         group.enter()
@@ -518,6 +529,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
 
         let (parseResult, faceFade, faceGeomInit) = parseResultBox.withLock { $0 }
         let depthResult = depthResultBox.withLock { $0 }
+        var handUniformsCopy = handUniformsBox.withLock { $0 }
 
         if depthResult.valid && !depthLoggedBench {
             depthLoggedBench = true
@@ -663,6 +675,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encoder.setBytes(&uniformCopy, length: MemoryLayout<ShaderParams>.stride, index: 0)
                 encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                 encoder.setBuffer(sceneStatsBuffer, offset: 0, index: 2)
+                encoder.setBytes(&handUniformsCopy, length: MemoryLayout<HandMaskUniforms>.stride, index: 3)
                 encoder.dispatchThreads(grid, threadsPerThreadgroup: threadgroupSize(for: portraitPSO))
             }
 
@@ -708,6 +721,7 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
                 encoder.setBytes(&faceGeomCopy, length: MemoryLayout<FaceGeomUniforms>.stride, index: 1)
                 encoder.setBuffer(palBuf, offset: 0, index: 2)
                 encoder.setBuffer(sceneStatsBuffer, offset: 0, index: 3)
+                encoder.setBytes(&handUniformsCopy, length: MemoryLayout<HandMaskUniforms>.stride, index: 4)
                 encoder.dispatchThreads(coarseGrid, threadsPerThreadgroup: threadgroupSize(for: cellsPSO))
 
                 let prevCozy = cozyCellPair[cozyPingIdx]

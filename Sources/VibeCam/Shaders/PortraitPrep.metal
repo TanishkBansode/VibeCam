@@ -85,6 +85,7 @@ kernel void portrait_protagonist_prep(
     constant ShaderParams&           p          [[buffer(0)]],
     constant FaceGeomUniforms&       fg         [[buffer(1)]],
     constant ScenePhotometry&        stats      [[buffer(2)]],
+    constant HandMaskUniforms&       hands      [[buffer(3)]],
     uint2                            gid        [[thread_position_in_grid]]
 ) {
     if (gid.x >= p.srcWidth || gid.y >= p.srcHeight) return;
@@ -103,7 +104,8 @@ kernel void portrait_protagonist_prep(
 
     float3 raw = applySoftAWB(clamp(camTex.sample(linearClamp, camUV).rgb, 0.0f, 1.0f), wbGain);
     FaceMasks fm = sampleFaceParseDual(parseA, parseB, camUV, fg, p);
-    float fgMask = (p.roomSplit != 0u) ? smoothstep(0.18f, 0.55f, maskTex.sample(linearClamp, camUV).r) : 1.0f;
+    float rawMaskVal = (p.roomSplit != 0u) ? maskTex.sample(linearClamp, camUV).r : 1.0f;
+    float fgMask = (p.roomSplit != 0u) ? smoothstep(0.18f, 0.55f, rawMaskVal) : 1.0f;
 
     // Complete 2D separable edge-preserving bilateral base
     float3 hCenter = clamp(horizTex.sample(linearClamp, uv).rgb, 0.0f, 1.0f);
@@ -159,11 +161,20 @@ kernel void portrait_protagonist_prep(
     float3 col = cleanRaw;
     float beauty = clamp(p.portraitBeauty, 0.0f, 1.2f);
     float faceSkinMask = clamp(fm.skin + fm.nose * 0.92f + fm.neck * 0.78f, 0.0f, 1.0f);
-    // Extend cohesive skin warmth/glare recovery to hands, wrists & lower neck strictly when roomSplit
-    // provides a real foreground silhouette (otherwise activeMaskTex is a 1x1 white fallback!).
+    // True semantic hand/finger/nail mask from ANE HandPose capsules + fallback prior for lower neck/arms
     float rawUserSkinL = hasSkinStats ? clamp(stats.skinStats.x, 0.18f, 0.85f) : 0.56f;
-    float fgSkinPrior = (p.roomSplit != 0u) ? evalFgSkinPrior(denoisedLab, fgMask, fm, stats, rawUserSkinL) : 0.0f;
-    float skinMask = max(faceSkinMask, fgSkinPrior * 0.85f);
+    float handGeo = evalHandGeo(camUV, hands, p.camAspect);
+    float3 handObjLab = (handGeo > 0.005f && limeGamma < 0.995f)
+                      ? linearToOklab(srgbToLinear(cleanRaw))
+                      : denoisedLab;
+    float handMask = gateHandMask(handGeo, rawMaskVal, p.roomSplit, handObjLab)
+                   * (1.0f - clamp(fm.hair + fm.eyes + fm.brows + fm.glasses, 0.0f, 1.0f));
+    float fgSkinPrior = (p.roomSplit != 0u && p.hasFaceParse != 0u && p.faceParseFade > 0.25f)
+                      ? evalFgSkinPrior(denoisedLab, fgMask, fm, stats, rawUserSkinL)
+                      : 0.0f;
+    float handOrPrior = max(handMask * 0.95f, fgSkinPrior * 0.35f);
+    float skinMask = max(faceSkinMask, handOrPrior);
+    float realPrepSkin = max(faceSkinMask, handMask);
 
     // 3. Inclusive Albedo-Anchored OKLab Skin Grade + Cool Edge-Light & Red-Bounce Recovery
     if (beauty > 0.01f && skinMask > 0.01f) {
@@ -185,10 +196,12 @@ kernel void portrait_protagonist_prep(
             float2 userSkinAB = stats.skinStats.yz;
             float userChroma = length(userSkinAB);
             if (userChroma > 0.025f) {
-                float coolGlare = (1.0f - smoothstep(-0.022f, 0.016f, lab.z - userSkinAB.y * 0.52f))
-                                + (1.0f - smoothstep(-0.022f, 0.012f, lab.y - userSkinAB.x * 0.52f));
-                float glarePull = clamp(coolGlare * 0.72f, 0.0f, 0.88f)
-                                * max(fm.skin + fm.nose * 0.75f + fm.neck * 0.65f, fgSkinPrior * 0.85f);
+                // Pull cool/desaturated side-daylight or Edge-Light cheeks & hands back to the speaker's
+                // own measured skin tone (0.72 ratio catches cool window speculars without altering normal cheeks).
+                float coolGlare = (1.0f - smoothstep(-0.018f, 0.020f, lab.z - userSkinAB.y * 0.72f))
+                                + (1.0f - smoothstep(-0.018f, 0.016f, lab.y - userSkinAB.x * 0.72f));
+                float glarePull = clamp(coolGlare * 0.78f, 0.0f, 0.92f)
+                                * max(fm.skin + fm.nose * 0.75f + fm.neck * 0.65f, handOrPrior);
                 lab.y = mix(lab.y, userSkinAB.x, glarePull);
                 lab.z = mix(lab.z, userSkinAB.y, glarePull);
 
@@ -205,8 +218,8 @@ kernel void portrait_protagonist_prep(
             }
         }
 
-        lab.y = mix(lab.y, clamp(lab.y, 0.026f, 0.105f), 0.38f * beauty);
-        lab.z = mix(lab.z, clamp(lab.z, 0.032f, 0.125f), 0.34f * beauty);
+        lab.y = mix(lab.y, clamp(lab.y, 0.026f, 0.105f), 0.38f * beauty * realPrepSkin);
+        lab.z = mix(lab.z, clamp(lab.z, 0.032f, 0.125f), 0.34f * beauty * realPrepSkin);
 
         // Inclusive albedo-anchored specular shoulder (catches nose/cheek hot spots across Fitzpatrick I-VI!)
         float skinHiKnee = clamp(userSkinL + 0.090f, 0.44f, 0.83f);
@@ -237,11 +250,16 @@ kernel void portrait_protagonist_prep(
         float3 hLab = linearToOklab(srgbToLinear(hairCol));
 
         float hairBaseOkL = expectedSkinOkL(clamp(stats.hairStats.x, 0.12f, 0.92f), limeGamma, p.lightLift, false);
-        float glareKnee = min(0.88f, hairBaseOkL + 0.14f);
+        // On genuinely dark hair (hairBaseOkL < 0.36), compress direct-sunlight glare harder so
+        // glossy black hair keeps rich depth instead of washing out to flat beige-gray [5]/[6].
+        // Blonde/silver hair (hairBaseOkL >= 0.36) stays untouched!
+        bool isDarkHair = (hairBaseOkL < 0.36f);
+        float glareKnee = isDarkHair ? min(0.40f, hairBaseOkL + 0.11f) : min(0.88f, hairBaseOkL + 0.14f);
         if (hLab.x > glareKnee) {
             float excess = hLab.x - glareKnee;
-            hLab.x = glareKnee + excess / (1.0f + excess * 7.2f);
-            float glareFactor = clamp(excess * 3.6f, 0.0f, 0.92f);
+            float compK = isDarkHair ? 10.0f : 7.2f;
+            hLab.x = glareKnee + excess / (1.0f + excess * compK);
+            float glareFactor = clamp(excess * (isDarkHair ? 4.4f : 3.6f), 0.0f, 0.94f);
             float2 baseHairAB = stats.hairStats.yz;
             hLab.y = mix(hLab.y, baseHairAB.x, glareFactor);
             hLab.z = mix(hLab.z, baseHairAB.y, glareFactor);

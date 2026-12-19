@@ -39,6 +39,7 @@ This `main` branch focuses exclusively on perfecting **CozyPixel** — an indie-
    • VNDetectFaceLandmarksRequest (76-pt, Rev 3) ──► 1:1 Square CoreImage Portrait Crop (512×512)
    • 19-Class BiSeNet FaceParsing (MIT MLProgram FP16, ANE) ──► 64×64 Logits → GPU Bilinear + Softmax
    • VNGeneratePersonSegmentation (.balanced ANE) ──► Full-body silhouette mask
+   • VNDetectHumanHandPoseRequest (21-pt × 2 hands, ANE) ──► Tapered hand-capsule SDF mask
    • Optional: Depth Anything 3 Small (Apache-2.0 504×280 MLProgram, .cpuAndGPU) ──► Confidence-Weighted 3D Normals
                                  │
                                  ▼ (Metal GPU Compute)
